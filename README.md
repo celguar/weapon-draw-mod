@@ -153,6 +153,16 @@ the build it was written for:
    back with `memcmp`, and the page's permissions are restored;
 4. `FlushInstructionCache` runs after the store, as the sibling project's patch
    path does.
+5. the page is asked for once, before both hooks, so one launch has one landing
+   page and one install line naming it — asking for it inside the hook path left
+   two pages per launch and a hook pointing at the older one;
+6. each landing is assembled with all five of its slots filled (detour, flag,
+   unit, state, resume) and then read back out of the page it will be jumped
+   into, and its resume slot must name the two bytes the hook left intact. An
+   unfilled resume is a `ret` to address 0 inside the client's own function, the
+   symptom a real client reported as `the instruction at "0x00000000"
+   referenced memory at "0x00000000"`, and the read-back refuses it before any
+   hook exists.
 
 ## Mode ladder (`sheathe-mod.mode`, next to the `.dll`)
 
@@ -163,11 +173,31 @@ the build it was written for:
 | `a` | the hooks install and animate: the rung this mod is about |
 | `f` | same as `a`; the shipping default when the mode file is absent |
 
-After the rung, `w` and `c` say which site installs (the watcher, the reconcile's
-fallback; with neither letter, both), `p` turns the player test off so creatures,
-pets and totems animate too, and `v` turns the diagnostic logging on. So `av`
-animates both sites for player units and prints the per-change lines. A letter
-that is not one of these is an error, and the log names it.
+After the rung, in any order:
+
+- `w` and `c` say which site installs (the watcher, the reconcile's fallback;
+  with neither letter, both);
+- the units the flag may change: nothing means player units the client does not
+  control, which is the shipping set; `p` means every kind either site reaches
+  (players, pets, creatures, totems); `k` means only the units whose player bit
+  is clear;
+- `#1,8,11` restricts the units to those class ids — the client's `ChrClasses`
+  row indexes, the byte the setter reads at `[[unit+0x110]+0x79]` at `0x611d12`
+  before its relic test: `1` warrior, `2` hunter, `3` paladin, `4` rogue,
+  `5` priest, `7` shaman, `8` mage, `9` warlock, `11` druid;
+- `x40` caps how many **different** units one launch is given the animation,
+  counted by unit pointer so one unit that sheathes ten times is still one unit,
+  and the rest keep the stock at-once change; `x0`, the default, is no cap. A
+  crowded city with a cap is how the frame time is kept down, and a small cap is
+  how a suspected crash is reproduced with less going on;
+- `v` turns the diagnostic logging on.
+
+So `a` animates both sites for player units, `aw` only the watcher, `akv` only
+the creatures with per-change lines, and `ac#1,8,11x40` the reconcile for
+warriors, mages and druids, forty units at most. The selection a run is using is
+named in both the mode line and the install line — kinds, class ids and cap — so
+a report says which units the run was even allowed to touch. A letter that is
+not one of these is an error, and the log names it.
 
 The ladder is three rungs deep on purpose: `n` says whether the pins are true of
 this client at all, `s` says whether the store, the landing and the run-back
@@ -183,7 +213,11 @@ land, `VirtualAlloc` or `VirtualProtect` refusing) are on every level. With `v`,
 the per-change lines name the site, the unit and the state the landing really was
 handed, so a change can be matched against a crash report, and "the landing runs
 but the animation does not" separates from "the landing never runs". `LogTally`
-prints the visit count and the flag the resumed calls got at the end of the run.
+prints the visit count, the flag the resumed calls got, and what the unit gates
+decided — how many units were refused by the kind gate, by the class list and by
+the cap, and how many different units were given the animation — at the end of
+the install and every 256 times a landing ran afterwards, so a long run can be
+read from its tail.
 `TrimLogFile` cuts the file to its newest 64 KB once it passes 512 KB, on a line
 boundary, so the previous launch's install line is still there to compare a new
 run against.
@@ -204,8 +238,8 @@ still writes its usual `Errors\*.txt` afterwards.
 Both build paths were run and both images verified:
 
 ```
-build\Release\sheathe.dll  140288 bytes  imagebase 0x10000000  machine 0x14c
-out\sheathe.dll            139264 bytes  imagebase 0x14000000  machine 0x14c
+build\Release\sheathe.dll  142848 bytes  imagebase 0x10000000  machine 0x14c
+out\sheathe.dll            142336 bytes  imagebase 0x14000000  machine 0x14c
    export Load (ordinal 1)          imports: kernel32.dll only
    k_landing_watcher   38 bytes in .rdata, tail c3
    k_landing_reconcile 38 bytes in .rdata, tail c3

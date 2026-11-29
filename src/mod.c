@@ -146,10 +146,41 @@
  *     f        same as a; the shipping default when the mode file is absent
  *   After the rung, w and c say WHICH site installs -- w is the watcher of the
  *   server's sheathe byte, c is the animation reconcile's fallback; with neither
- *   letter, both. `p` turns the player test off, so creatures, pets and totems
- *   animate as well; `v` turns the diagnostic logging on. So `a` animates both
- *   sites for player units, `aw` animates only the watcher and `ac` animates only
- *   the reconcile, and any of them with `v` prints the per-change lines.
+ *   letter, both.
+ *
+ *   Then, in any order, the units the flag is allowed to change:
+ *     (nothing)  player units the client does not control: the shipping set
+ *     p          every kind either site reaches: players, pets, creatures,
+ *                totems, everything with a body model
+ *     k          only the units whose player bit is clear: pets, creatures,
+ *                totems, and the npcs the client has no player for
+ *   p and k together mean every kind, the same as p alone.
+ *
+ *   `#` takes a comma-separated list of class ids and restricts the units to
+ *   those classes -- the class byte is read the way the setter reads it for its
+ *   ranged test, `mov eax, [esi+0x110]` then `movzx eax, byte [eax+0x79]` at
+ *   0x611d12, the index into the client's ChrClasses rows at 0xc0def4:
+ *     1 warrior   2 hunter    3 paladin   4 rogue     5 priest
+ *     7 shaman    8 mage      9 warlock  11 druid
+ *   (ids 6 and 10 are in the table's range but no vanilla class uses them, and
+ *   a class whose row's +0x40 relic column is set -- paladin, shaman, druid --
+ *   is one the setter already refuses for the ranged state, so a list holding
+ *   only those three animates their melee and away changes.) A creature's class
+ *   byte is whatever its fields object holds, so a class list with k is a test
+ *   tool, not a setting to ship.
+ *
+ *   `x<n>` caps how many DIFFERENT units one launch is given the animation,
+ *   counted by unit pointer so one unit that sheathes ten times is still one
+ *   unit; the rest keep the stock at-once change. x0, the default, is no cap.
+ *   A crowded city with a cap is how the frame time is kept down, and a small
+ *   cap is how a suspected crash gets reproduced with less going on.
+ *
+ *   `v` turns the diagnostic logging on: one line per sheathe change, and a
+ *   tally every 256 times a landing ran.
+ *
+ *   So `a` animates both sites for player units, `aw` only the watcher, `akv`
+ *   only the creatures with per-change lines, `ac#1,8,11x40` the reconcile for
+ *   warriors, mages and druids, forty units at most.
  *
  *   A letter that is not one of these is an error, so the whole file is read
  *   before anything is chosen, and the log names the letter that was not one.
@@ -259,10 +290,14 @@ static const unsigned char k_reconcile_call[] = {
  * about esp ever differs from the stock run.
  *
  * The shape is one table per site rather than an assembler's output: the build
- * has no assembler to find, the four addresses are patched into named slots at
+ * has no assembler to find, the five addresses are patched into named slots at
  * install, and verify_dll.py disassembles the array straight out of the linked
  * image, so the stack math can be re-read from real code rather than from a
- * comment.
+ * comment. The resume is a slot and not a baked constant on purpose: a client
+ * whose pins pass but whose site sits elsewhere still gets the resume its own
+ * site needs, and BuildStub reads the landing back from the page after laying
+ * it down, so a landing that does not name its own resume is refused before
+ * any hook exists.
  *
  * Watcher: `this` is eax (mov ecx,eax two bytes after the hook), the state is
  * ecx (push ecx last) and the site's send immediate is 0.
@@ -354,6 +389,9 @@ static char g_logPath[MAX_PATH];  /* <dir>\sheathe-mod.log.txt            */
 static char g_mode;               /* the mode file's first letter         */
 static int g_verbose;             /* 'v' in the mode file                 */
 static int g_all_units;           /* 'p': the player test is off          */
+static int g_creature_only;       /* 'k': only units whose player bit is clear  */
+static DWORD g_class_mask;        /* '#ids': bit (class id) set, 0 means no list */
+static DWORD g_unit_limit;        /* 'x<n>': most distinct units, 0 means no cap */
 static int g_want_watcher;        /* which sites this mode asked for       */
 static int g_want_reconcile;
 static int g_ready;               /* the landings are live: set after install */
@@ -387,6 +425,17 @@ static volatile DWORD g_seen_unit;
 static volatile DWORD g_seen_state;
 static volatile DWORD g_seen_site;
 static volatile DWORD g_visits;
+
+/* What the unit gates decided, so a tally can say which units a run was even
+ * allowed to touch: how many were refused by each gate, and the distinct units
+ * the animation was handed to. Only C writes these, so unlike the flags they do
+ * not need volatile. */
+#define G_ANIM_MAX 128u
+static DWORD g_animated[G_ANIM_MAX];    /* the unit pointers animated so far */
+static DWORD g_animated_n;
+static DWORD g_refused_kind;
+static DWORD g_refused_class;
+static DWORD g_refused_limit;
 
 /* ---------------------------------------------------------- logging *****/
 
@@ -499,18 +548,28 @@ static void LogFirstCall(const char *site_name, DWORD unit, DWORD state)
 
 static void LogTally(void)
 {
-    char msg[256];
+    char msg[512];
 
     if (!g_verbose)
         return;
     snprintf(msg, sizeof msg,
              "the landings ran %u times: the last was the %c site, unit %#x, state"
              " %u, and the flags the resumed calls got were %u for the watcher and"
-             " %u for the reconcile (1 is the stock at-once change, 0 is animated)",
+             " %u for the reconcile (1 is the stock at-once change, 0 is animated)."
+             " of the visits that reached a unit, %u were refused by the kind gate,"
+             " %u by the class list and %u by the cap, and %u different units were"
+             " given the animation",
              (unsigned)g_visits, (char)g_seen_site, g_seen_unit, g_seen_state,
-             (unsigned)g_flag_watcher, (unsigned)g_flag_reconcile);
+             (unsigned)g_flag_watcher, (unsigned)g_flag_reconcile,
+             (unsigned)g_refused_kind, (unsigned)g_refused_class,
+             (unsigned)g_refused_limit, (unsigned)g_animated_n);
     LogMsg(msg);
 }
+
+/* The mode line and the install line both name the selection the mode file
+ * asked for, so the phrase builder is declared here and defined beside the
+ * install line, after the addresses the install line prints. */
+static void DescribeUnits(char *out, unsigned n);
 
 /* --------------------------------------------------- the landing page ***/
 
@@ -522,8 +581,12 @@ static void LogTally(void)
 static int BuildStub(void)
 {
     unsigned char *page;
+    unsigned char want_w[STUB_LANDING_BYTES];
+    unsigned char want_c[STUB_LANDING_BYTES];
     DWORD detour_addr;
     DWORD value;
+    DWORD resume_w;
+    DWORD resume_c;
     long rel;
     char msg[512];
 
@@ -572,29 +635,46 @@ static int BuildStub(void)
     }
     g_page = page;
 
-    /* the two landings and the predicate stub, 64 bytes apart in the one page */
+    /* the two landings and the predicate stub, 64 bytes apart in the one page.
+     * Each landing is assembled in a local copy first and then stored into the
+     * page, because the read-back below has something to compare the page
+     * against: the const tables still carry zeroes in every slot, so comparing
+     * the page to a table would call an unfilled slot clean. */
     if (g_want_watcher) {
-        memcpy(page, k_landing_watcher, sizeof k_landing_watcher);
+        memcpy(want_w, k_landing_watcher, sizeof k_landing_watcher);
         detour_addr = (DWORD)(size_t)DetourWatcher;
-        memcpy(page + STUB_W_SLOT_DETOUR, &detour_addr, 4u);
+        memcpy(want_w + STUB_W_SLOT_DETOUR, &detour_addr, 4u);
         value = (DWORD)(size_t)&g_flag_watcher;
-        memcpy(page + STUB_W_SLOT_FLAG, &value, 4u);
+        memcpy(want_w + STUB_W_SLOT_FLAG, &value, 4u);
         value = (DWORD)(size_t)&g_arg_unit;
-        memcpy(page + STUB_W_SLOT_UNIT, &value, 4u);
+        memcpy(want_w + STUB_W_SLOT_UNIT, &value, 4u);
         value = (DWORD)(size_t)&g_arg_state;
-        memcpy(page + STUB_W_SLOT_STATE, &value, 4u);
+        memcpy(want_w + STUB_W_SLOT_STATE, &value, 4u);
+        /* the resume is the site's own address and so a slot like the rest: the
+         * hook covers the site's three pushes plus the mov that puts `this` in
+         * ecx, and the two bytes after the hook are that mov. This is also the
+         * slot that decides where the landing's final ret goes, so an
+         * unfilled one is a ret to address 0 inside the client's own function
+         * -- which is exactly the crash a report shows as "the instruction at
+         * 0x00000000 referenced memory at 0x00000000". */
+        value = (DWORD)(ADDR_WATCHER_SITE - 2u);
+        memcpy(want_w + STUB_W_SLOT_RESUME, &value, 4u);
+        memcpy(page, want_w, sizeof k_landing_watcher);
         g_stub_watcher = page;
     }
     if (g_want_reconcile) {
-        memcpy(page + 64u, k_landing_reconcile, sizeof k_landing_reconcile);
+        memcpy(want_c, k_landing_reconcile, sizeof k_landing_reconcile);
         detour_addr = (DWORD)(size_t)DetourReconcile;
-        memcpy(page + 64u + STUB_C_SLOT_DETOUR, &detour_addr, 4u);
+        memcpy(want_c + STUB_C_SLOT_DETOUR, &detour_addr, 4u);
         value = (DWORD)(size_t)&g_flag_reconcile;
-        memcpy(page + 64u + STUB_C_SLOT_FLAG, &value, 4u);
+        memcpy(want_c + STUB_C_SLOT_FLAG, &value, 4u);
         value = (DWORD)(size_t)&g_arg_unit;
-        memcpy(page + 64u + STUB_C_SLOT_UNIT, &value, 4u);
+        memcpy(want_c + STUB_C_SLOT_UNIT, &value, 4u);
         value = (DWORD)(size_t)&g_arg_state;
-        memcpy(page + 64u + STUB_C_SLOT_STATE, &value, 4u);
+        memcpy(want_c + STUB_C_SLOT_STATE, &value, 4u);
+        value = (DWORD)(ADDR_RECONCILE_SITE - 2u);
+        memcpy(want_c + STUB_C_SLOT_RESUME, &value, 4u);
+        memcpy(page + 64u, want_c, sizeof k_landing_reconcile);
         g_stub_reconcile = page + 64u;
     }
 
@@ -608,16 +688,47 @@ static int BuildStub(void)
     memcpy(page + 128u + STUB_ACTIVE_SLOT_JUMP, &rel, 4u);
     g_stub_active = page + 128u;
 
+    /* read both landings back out of the page they will be jumped into. Every
+     * slot here is an address this process only knows now, so the page has to
+     * prove it holds them: an unfilled detour is a call to 0 and an unfilled
+     * resume is a ret to 0, both inside the client's own function, and either
+     * one reaches the client only through a hook that is installed after this
+     * point. The compare is against the local copies, which carry the same
+     * slots filled: the const tables still hold zeroes in all of them. */
+    if ((g_want_watcher
+         && memcmp(page, want_w, sizeof k_landing_watcher) != 0)
+        || (g_want_reconcile
+            && memcmp(page + 64u, want_c, sizeof k_landing_reconcile) != 0)) {
+        LogMsg(STAMP " a landing in the page is not what was laid down: refusing to hook a page that does not hold its own landings");
+        return 0;
+    }
+    /* the resumes, read out of the page rather than named from the macros: the
+     * landing has to resume at the two bytes its hook left intact, and only the
+     * page can say it does */
+    resume_w = 0u;
+    resume_c = 0u;
+    if (g_want_watcher)
+        memcpy(&resume_w, (const void *)(g_stub_watcher + STUB_W_SLOT_RESUME), 4u);
+    if (g_want_reconcile)
+        memcpy(&resume_c, (const void *)(g_stub_reconcile + STUB_C_SLOT_RESUME), 4u);
+    if ((g_want_watcher && resume_w != (DWORD)(ADDR_WATCHER_SITE - 2u))
+        || (g_want_reconcile && resume_c != (DWORD)(ADDR_RECONCILE_SITE - 2u))) {
+        LogMsg(STAMP " a landing does not resume at the two bytes its hook left intact: refusing to hook it");
+        return 0;
+    }
+
     snprintf(msg, sizeof msg,
              "the landings: %u bytes at %#x for the watcher site, %u at %#x for the"
              " reconcile site, in a page at %#x, calling the detours at %#x and %#x"
-             " and reading the flags at %#x and %#x; the predicate stub at %#x"
+             " and reading the flags at %#x and %#x and resuming at %#x and %#x, all"
+             " read back from the page; the predicate stub at %#x"
              " tail-calls the client's IsActivePlayerUnit at %#x",
              (unsigned)sizeof k_landing_watcher, (unsigned)(size_t)g_stub_watcher,
              (unsigned)sizeof k_landing_reconcile, (unsigned)(size_t)g_stub_reconcile,
              (unsigned)(size_t)g_page,
              (unsigned)(size_t)DetourWatcher, (unsigned)(size_t)DetourReconcile,
              (unsigned)(size_t)&g_flag_watcher, (unsigned)(size_t)&g_flag_reconcile,
+             resume_w, resume_c,
              (unsigned)(size_t)g_stub_active,
              (unsigned)ADDR_IS_ACTIVE_PLAYER_UNIT);
     LogMsg(msg);
@@ -634,29 +745,21 @@ static int BuildStub(void)
     return 1;
 }
 
-/* One hook: the pin, the store, the read-back. Factored out so a rung-s run and
- * a rung-a run put the SAME bytes in through the SAME checks: a run that dies
- * while the other rung is clean is then proof about the landing and the flag,
- * not about the pins or the store.
+/* The facts a hook needs about its site, checked before any page is asked for:
+ * the pinned pushes, that the pinned window really ends in a call, and that the
+ * call is the setter. Factored out so a rung-s run and a rung-a run put the
+ * SAME bytes in through the SAME checks: a run that dies while the other rung
+ * is clean is then proof about the landing and the flag, not about the pins or
+ * the store.
 
- * `which` says which of the two landings this hook jumps to, and the landing is
- * looked up AFTER BuildStub because it is the copy in the executable page that
- * the client jumps into, never the const array: that array lives in the image's
- * read-only data, where a jmp would fault, and its imm32 slots are still the
- * zeroes the tables carry, so a hook aimed at it would both fault and hand the
- * detour a null flag. */
-static int PatchHook(DWORD hook_at, DWORD site, const unsigned char *pin, char which)
+ * `which` says which of the two landings the hook would jump to, and is only
+ * used to name the site in a refusal. */
+static int CheckSite(DWORD hook_at, DWORD site, const unsigned char *pin, char which)
 {
     unsigned char *at;
-    unsigned char *page_base;
-    unsigned char *landing;
-    unsigned char patched[8];
-    DWORD old_protect;
     DWORD call_at;
     DWORD delta;
     DWORD target;
-    long rel;
-    int perms;
     char msg[256];
 
     at = (unsigned char *)(size_t)hook_at;
@@ -691,15 +794,46 @@ static int PatchHook(DWORD hook_at, DWORD site, const unsigned char *pin, char w
     if (target != ADDR_SET_SHEATHE_STATE) {
         snprintf(msg, sizeof msg,
                  "the call at %#x resolves to %#x, not the setter at %#x: this"
-                 " client's site is not the sheathe setter, refusing to patch",
+                 " client's %c site is not the sheathe setter, refusing to patch",
                  (unsigned)call_at, (unsigned)target,
-                 (unsigned)ADDR_SET_SHEATHE_STATE);
+                 (unsigned)ADDR_SET_SHEATHE_STATE, which);
         LogMsg(msg);
         return 0;
     }
+    return 1;
+}
 
-    if (!BuildStub())
+/* One hook: the store and the read-back, once the page holds its landings and
+ * the site has passed CheckSite. The landing is looked up AFTER BuildStub
+ * because it is the copy in the executable page that the client jumps into,
+ * never the const array: that array lives in the image's read-only data, where
+ * a jmp would fault, and its imm32 slots are still the zeroes the tables carry,
+ * so a hook aimed at it would both fault and hand the detour a null flag. */
+static int PatchHook(DWORD hook_at, DWORD site, const unsigned char *pin, char which)
+{
+    unsigned char *at;
+    unsigned char *page_base;
+    unsigned char *landing;
+    unsigned char patched[8];
+    DWORD old_protect;
+    DWORD call_at;
+    long rel;
+    int perms;
+    char msg[256];
+
+    at = (unsigned char *)(size_t)hook_at;
+    call_at = (DWORD)(site);
+
+    /* the pin again, so a hook is never installed on bytes that were not
+     * checked at the moment of the store */
+    if (memcmp((const void *)(size_t)hook_at, pin, 7u) != 0) {
+        snprintf(msg, sizeof msg,
+                 "the 7 bytes at %#x are not the pinned push send / push instant"
+                 " / push state / mov ecx: refusing to patch this client",
+                 (unsigned)hook_at);
+        LogMsg(msg);
         return 0;
+    }
 
     /* which landing this hook reaches: the copy BuildStub laid down in the
      * executable page, which is the only copy with the addresses this process
@@ -760,24 +894,85 @@ static int ActivePlayerUnit(void)
     return stub() != 0;
 }
 
-/* The unit's own player bit: bit 4 of the type word of its descriptor,
- * [[this+8]+8] the way benilla-re writes it, and the same test the setter runs
- * at 0x611d04 before its class test. A unit that does not have it is a creature,
- * a pet, a totem or a game object, and those keep the stock at-once change. */
-static int PlayerUnit(DWORD unit)
+/* The kind gate: bit 4 of the type word of the unit's descriptor, [[unit+8]+8],
+ * the same test the setter runs at 0x611d04 before its class test. A unit that
+ * does not have it is a creature, a pet, a totem or a game object. The default
+ * animates the player units, `p` any kind and `k` only the ones without the bit,
+ * and the log names which of the three a run was using. */
+static int KindOk(DWORD unit)
 {
     DWORD desc;
+    int player;
 
-    if (g_all_units)
-        return 1;
     if (unit == 0u || (unit & 3u) != 0u)
         return 0;
     desc = ((const DWORD *)((size_t)unit + 8u))[0];
     if (desc == 0u || (desc & 3u) != 0u)
         return 0;
-    if ((((const DWORD *)((size_t)desc + 8u))[0] >> 4) & 1u)
+    player = (((const DWORD *)((size_t)desc + 8u))[0] >> 4) & 1u;
+    if (g_all_units)
+        return 1;
+    if (g_creature_only)
+        return !player;
+    return player;
+}
+
+/* The class byte, read exactly as the setter reads it for its ranged test at
+ * 0x611d12: `mov eax, [esi+0x110]` is the fields object and `movzx eax, byte
+ * [eax+0x79]` is the ChrClasses row index. -1 when the read is not possible.
+ * For a player unit this is one of the eleven class ids; for a creature it is
+ * whatever that field happens to hold, which is why a class list is a filter on
+ * the player kinds and a test tool on the rest. */
+static int UnitClass(DWORD unit)
+{
+    DWORD fields;
+    DWORD cls;
+
+    if (unit == 0u || (unit & 3u) != 0u)
+        return -1;
+    fields = ((const DWORD *)((size_t)unit + 0x110u))[0];
+    if (fields == 0u || (fields & 3u) != 0u)
+        return -1;
+    cls = *(const unsigned char *)((size_t)fields + 0x79u);
+    return (int)cls;
+}
+
+/* The class gate, only a gate when the mode file named ids: a mask with bit
+ * (class id) set. A class that cannot be read is refused, because a unit whose
+ * class is unknown is not known to be in the list either. */
+static int ClassOk(DWORD unit)
+{
+    int cls;
+
+    if (!g_class_mask)
+        return 1;
+    cls = UnitClass(unit);
+    if (cls < 0 || cls > 31)
+        return 0;
+    if (((g_class_mask >> cls) & 1u) != 0u)
         return 1;
     return 0;
+}
+
+/* The per-launch cap. Counted by unit pointer, so one unit that sheathes ten
+ * times is one unit and a crowded city that reaches the cap leaves the rest at
+ * the stock at-once change. Under the cap the unit is remembered, so a unit
+ * that animates again still counts once and the cap never starves a busy unit. */
+static int LimitRoom(DWORD unit)
+{
+    unsigned i;
+
+    if (!g_unit_limit)
+        return 1;
+    for (i = 0; i < g_animated_n; i++) {
+        if (g_animated[i] == unit)
+            return 1;
+    }
+    if (g_animated_n >= g_unit_limit || g_animated_n >= G_ANIM_MAX)
+        return 0;
+    g_animated[g_animated_n] = unit;
+    g_animated_n++;
+    return 1;
 }
 
 /* The one answer both sites need: 0 means "animate", 1 means "the stock at-once
@@ -815,12 +1010,24 @@ static void Decide(DWORD site_tag, const char *site_name,
     if (ActivePlayerUnit())
         return;
 
-    if (!PlayerUnit(unit))
+    if (!KindOk(unit)) {
+        g_refused_kind++;
         return;
+    }
+    if (!ClassOk(unit)) {
+        g_refused_class++;
+        return;
+    }
+    if (!LimitRoom(unit)) {
+        g_refused_limit++;
+        return;
+    }
 
     *flag = 0u;
     if (g_verbose)
         LogFirstCall(site_name, unit, state);
+    if ((g_visits % 256u) == 0u)
+        LogTally();
 }
 
 static void DetourWatcher(void)
@@ -1009,13 +1216,22 @@ static int ReadModeFile(void)
     char want_mode;
     int verbose = 0;
     int all_units = 0;
+    int creature_only = 0;
+    DWORD class_mask = 0u;
+    DWORD limit = 0u;
     int pick_watcher = 0, pick_reconcile = 0;
     int seen_rung = 0;
+    unsigned id;
+    unsigned digits;
     char msg[256];
+    char units[128];
 
     g_mode = 'f';
     g_verbose = 0;
     g_all_units = 0;
+    g_creature_only = 0;
+    g_class_mask = 0u;
+    g_unit_limit = 0u;
     g_want_watcher = 1;
     g_want_reconcile = 1;
 
@@ -1055,29 +1271,103 @@ static int ReadModeFile(void)
             all_units = 1;
             continue;
         }
+        if (buf[i] == 'k') {
+            creature_only = 1;
+            continue;
+        }
+        if (buf[i] == 'x') {
+            /* x<n>: the cap on how many different units a launch animates. The
+             * digits have to follow the x with no space, because a space is a
+             * word break for the whole file. */
+            limit = 0u;
+            digits = 0u;
+            i++;
+            while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                limit = limit * 10u + (unsigned)(buf[i] - '0');
+                i++;
+                digits++;
+            }
+            if (digits == 0u) {
+                snprintf(msg, sizeof msg,
+                         "mode file: an x with no digits after it, so no cap");
+                LogMsg(msg);
+                limit = 0u;
+            } else if (limit > G_ANIM_MAX) {
+                snprintf(msg, sizeof msg,
+                         "mode file: the cap x%u is more than the %u units the mod"
+                         " can remember, using %u",
+                         (unsigned)limit, (unsigned)G_ANIM_MAX, (unsigned)G_ANIM_MAX);
+                LogMsg(msg);
+                limit = G_ANIM_MAX;
+            }
+            i--;
+            continue;
+        }
+        if (buf[i] == '#') {
+            /* #ids: a comma-separated list of class ids, and the list ends at the
+             * first letter that is not one of them, which is what lets a cap
+             * follow it. The ids are the client's ChrClasses row indexes, the
+             * byte the setter reads at [[unit+0x110]+0x79] before its relic test,
+             * so 0 is not a class and nothing above 11 has a row. */
+            i++;
+            while (i < n) {
+                if (buf[i] == ',' || buf[i] == ' ' || buf[i] == '\t') {
+                    i++;
+                    continue;
+                }
+                if (buf[i] < '0' || buf[i] > '9')
+                    break;
+                id = 0u;
+                while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                    id = id * 10u + (unsigned)(buf[i] - '0');
+                    i++;
+                }
+                if (id == 0u || id > 11u) {
+                    snprintf(msg, sizeof msg,
+                             "mode file: %u is not a class id the client's ChrClasses"
+                             " rows answer for, skipping it",
+                             id);
+                    LogMsg(msg);
+                    continue;
+                }
+                class_mask |= (1u << id);
+            }
+            if (!class_mask) {
+                snprintf(msg, sizeof msg,
+                         "mode file: the # list named no class, so the units are not"
+                         " filtered by class");
+                LogMsg(msg);
+            }
+            i--;
+            continue;
+        }
         if (buf[i] == 'v') {
             verbose = 1;
             continue;
         }
         snprintf(msg, sizeof msg,
-                 "mode file: the letter %c is not a rung or a site or a level"
-                 " (n, s, a, f then w, c, then p, v): using the default rung f and"
-                 " reading the rest of the file",
+                 "mode file: the letter %c is not a rung or a site or a unit or a"
+                 " level (n, s, a, f then w, c then p, k, v then #ids and x<n>),"
+                 " using the default rung f and reading the rest of the file",
                  buf[i]);
         LogMsg(msg);
     }
     g_mode = Rung(want_mode);
     g_verbose = verbose;
     g_all_units = all_units;
+    g_creature_only = creature_only;
+    g_class_mask = class_mask;
+    g_unit_limit = limit;
     if (pick_watcher || pick_reconcile) {
         g_want_watcher = pick_watcher;
         g_want_reconcile = pick_reconcile;
     }
+    DescribeUnits(units, sizeof units);
     snprintf(msg, sizeof msg, "mode: rung %c, sites %s%s, units %s, logging %s",
              g_mode,
              g_want_watcher ? "w" : "",
              g_want_reconcile ? "c" : "",
-             all_units ? "all" : "players",
+             units,
              verbose ? "verbose" : "quiet");
     LogMsg(msg);
     return 1;
@@ -1129,10 +1419,53 @@ static void DescribeRung(char rung)
 /* The install line names everything a player needs to know: the .dll, the
  * client's build, the rungs, both hook sites, the setter and the logging level.
  * It is the one line a clean run writes. */
+/* The selection the mode file asked for, in one phrase, so the mode line and
+ * the install line both name the units a run was allowed to touch: the kinds,
+ * the class ids if the mode file gave any, and the cap. */
+static void DescribeUnits(char *out, unsigned n)
+{
+    unsigned used;
+    unsigned i;
+    int first;
+
+    if (g_all_units)
+        snprintf(out, n, "all kinds");
+    else if (g_creature_only)
+        snprintf(out, n, "creature kinds");
+    else
+        snprintf(out, n, "player kinds");
+    used = (unsigned)strlen(out);
+    if (used >= n)
+        return;
+    if (!g_class_mask) {
+        snprintf(out + used, n - used, ", any class");
+        used += (unsigned)strlen(out + used);
+    } else {
+        snprintf(out + used, n - used, ", classes");
+        used += (unsigned)strlen(out + used);
+        first = 1;
+        for (i = 0u; i < 32u && used < n; i++) {
+            if (((g_class_mask >> i) & 1u) == 0u)
+                continue;
+            snprintf(out + used, n - used, "%s%u", first ? " " : ",", i);
+            used += (unsigned)strlen(out + used);
+            first = 0;
+        }
+    }
+    if (used >= n)
+        return;
+    if (!g_unit_limit)
+        snprintf(out + used, n - used, ", no cap");
+    else
+        snprintf(out + used, n - used, ", cap %u units", (unsigned)g_unit_limit);
+}
+
 static void LogInstallLine(const char *note)
 {
     char msg[512];
+    char units[128];
 
+    DescribeUnits(units, sizeof units);
     snprintf(msg, sizeof msg,
              "installed: sheathe.dll for the client, rung %c, sites %s%s, units %s,"
              " logging %s; the server-sheathe-byte watcher at %#x hooks %#x, the"
@@ -1140,7 +1473,7 @@ static void LogInstallLine(const char *note)
              " toggle %#x; %s",
              g_mode,
              g_want_watcher ? "w" : "", g_want_reconcile ? "c" : "",
-             g_all_units ? "all" : "players",
+             units,
              g_verbose ? "verbose" : "quiet",
              (unsigned)ADDR_WATCHER, (unsigned)(ADDR_WATCHER_SITE - 7u),
              (unsigned)ADDR_RECONCILE, (unsigned)(ADDR_RECONCILE_SITE - 7u),
@@ -1169,6 +1502,22 @@ DWORD Load(void)
          * facts */
         LogInstallLine("no hook installed (rung n)");
         return 0;
+    }
+
+    /* the sites are checked first and the page is asked for once after that:
+     * asking for the page inside the hook path left two landing pages per
+     * launch, the watcher hook pointing at the older one and the reconcile
+     * hook at the newer, and a log that named two pages for one run. One page
+     * is what a report needs to be readable against. */
+    if ((g_want_watcher
+         && !CheckSite(ADDR_WATCHER_SITE - 7u, ADDR_WATCHER_SITE, k_watcher_call, 'w'))
+        || (g_want_reconcile
+            && !CheckSite(ADDR_RECONCILE_SITE - 7u, ADDR_RECONCILE_SITE, k_reconcile_call, 'c')))
+        return 1;
+
+    if (!BuildStub()) {
+        LogMsg(STAMP " the landing page could not be built: refusing to run half-patched");
+        return 1;
     }
 
     if (g_want_watcher) {

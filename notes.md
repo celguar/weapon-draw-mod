@@ -161,7 +161,7 @@ are not is byte-identical to a stock retail copy — see below.
 
 ## 6. Against real clients
 
-`python probe_hooksite.py`, both copies, exit 0:
+`python probe_hooksite.py`, three `WoW.exe` copies on this machine, exit 0:
 
 - all four pinned windows matched: the nine-byte prologues `55 8b ec 8b 45 0c 8b
   4d 08` at `0x604c70` and `55 8b ec 51 53 56 57 8b f1` at `0x5fdf80`, the seven
@@ -173,11 +173,20 @@ are not is byte-identical to a stock retail copy — see below.
   the call address — `0x604ca0 0x604ca5 0x604ca7` and `0x5fe167 0x5fe16c
   0x5fe16e` — so the five-byte overwrite begins on an instruction boundary and
   the resume is the `mov ecx,<this>`;
-- the whole `.text` of the two copies is compared, and the only difference is one
-  byte in `0x3fe000` at `0x5b2122`, `9e` against `bc`. The watcher, the reconcile,
-  the setter, the toggle, `OnSheatheEvent 0x5ffb10` and `PlaySheatheSound
-  0x458530` are clean of it, so everything that decides the outcome is identical
-  between the two.
+- the whole `.text` is compared between the copies. Between the two `Patch_1.17.x`
+  copies the only difference is one byte in `0x3fe000` at `0x5b2122`, `9e` against
+  `bc`. The third copy, `G:\Games\twmoa_1181\WoW.exe`, the client the crashing
+  launch ran, differs from the first in 68 runs — but every one of them is at or
+  below `0x5b2123`, and the highest is that same byte. Runs like `e8 ed 5a 00`
+  against `e9 13 21 90` at `0x404100` and `0x46abc4` are other mods' patches: that
+  folder holds `VanillaFixes.exe`, `VfPatcher.dll` and `twloader.dll`, and the
+  patcher rewrote call sites in lower code. Nothing in the sheathe machinery, from
+  `0x5fa6d0` to `0x611d6c`, differs between the three: the crashing client's
+  watcher, reconcile, setter and toggle are the bytes the mod was written for.
+- and the boundary walk still answers for it: capstone's instruction starts over
+  `0x5fdf80` for `0x230` bytes contain `0x5fe167`, `0x5fe16c` and `0x5fe16e` in
+  all three, so the five-byte overwrite begins on an instruction boundary and the
+  resume is the `mov ecx,<this>` on the crashing client too.
 
 The disassembly of the two sites and of the setter (capstone over the real file)
 is what corrected the base and confirmed the gates:
@@ -205,3 +214,109 @@ is what corrected the base and confirmed the gates:
   `[esi+0xd3c] = old` at `0x611d6c`; and the tail picks `call 0x611b60`
   (`AnimateSheatheChange`) when `[ebp+0xc] == 0`, else `call 0x611770`
   (`ApplySheatheChange`) — the one branch the mod turns on.
+
+## 7. The crash a real client reported, and what fixed it
+
+The first installed build crashed in the user's client:
+
+```
+ERROR #132 (0x85100084) Fatal Exception
+Exception code: 0xC0000005 (ACCESS_VIOLATION)
+The instruction at "0x00000000" referenced memory at "0x00000000"
+Program: G:\Games\twmoa_1181\WoW.exe
+```
+
+Both reports from that day, `2026-11-29 10.13.39` and `10.18.26`, decode the same
+way, and the frame chain says where the fault is:
+
+- `eip = 0`, `esp = 0x8a5fb0`, and `esp == ebp - 0x1c`. The reconcile's own
+  `esp - 0xc` frame with its three pushes is `ebp - 0x1c` with no return address
+  under them — the stack of the resume, not of anything else.
+- the stack's return addresses end `... 0x5fe2f0 (call at 0x5fec0d -> 0x5fdf80)`:
+  `PlayAnimation` called `UpdateSheatheForAnimation`, the function the reconcile
+  hook lives in. So the fault is inside the hooked function, at its `ret`.
+- the two reports are the only ones in that folder that list `sheathe.dll` among
+  Loaded Modules; the earlier crashes from other days do not, so the client's own
+  machinery was fine and the mod was what broke.
+- the folder has `sheathe.dll` and `sheathe-mod.log.txt` but no `sheathe-mod.mode`
+  — the run was the default rung `f`, both sites.
+
+The mod's own log says more:
+
+- it printed the landing-page line **twice**, once for a page at `0x31c0000`
+  (the watcher hooked into it) and once for a page at `0x31d0000` (the reconcile
+  hooked into it). Two `VirtualAlloc`s, one per site, because `PatchHook` called
+  `BuildStub` itself: each site got a page of its own, and the hook the other
+  site had already installed pointed at the older page.
+- the last sheathe change in flight was the `c` site, unit `0x3dec9408`, state 1,
+  and the landings had run **1** time — the watcher's visit happened, the crash
+  came after the reconcile's.
+- the handler line reads `ACCESS_VIOLATION 0xc0000005 at 0, read of 0`, and the
+  unit words next to it are the mod's own re-reads: `server byte 0x1` at
+  `[[unit+0x110]+0x278]`, `previous sheathe 0x1` at `unit+0xd3c`, `current
+  sheathe 0` at `unit+0xd40`. So the unit and its state were fine: what faulted
+  was an instruction fetch at 0.
+
+What was wrong: the landing tables are `const` and their `RESUME` slot is a
+zeroed `imm32` that nothing filled. The landing's last instruction is `push
+<resume>; ret`, so it pushed 0 and jumped to address 0 — a `ret` to null inside
+the client's own function, which is exactly "the instruction at 0 referenced
+memory at 0". The log confirms the shape: two pages for one launch, and the
+handler's line says the landings ran 1 time with the last change at the `c` site
+— so the reconcile's landing ran, its detour and logging completed, and the fault
+came at that landing's own last instruction. Both landings end at the same
+`push 0; ret`, which is why either site's visit reaches address 0.
+
+Fixed, and the fix is what the hook contract now states:
+
+1. the page is asked for **once**, before both hooks. `CheckSite` was factored
+   out of `PatchHook` and runs for both sites first, then one `BuildStub` writes
+   both landings into that one page. `PatchHook` calling `BuildStub` itself was
+   what asked a second time and left a hook pointing at the older page.
+2. `BuildStub` fills the `RESUME` slot with `site - 2`, the `mov ecx,<this>` the
+   five-byte overwrite left intact, and then assembles the landing into a local
+   copy and reads it back out of the page with `memcmp`, refusing the site when
+   the landing that lives in the page does not name its own resume. The install
+   line prints both resumes read out of the page, so a report can be read
+   without re-deriving them:
+
+```
+the watcher at 0x604ca5 hooks 0x604ca0, resume 0x604ca5  the reconcile at 0x5fe16c hooks 0x5fe167, resume 0x5fe16c
+```
+
+A run that installs and does not crash is what the re-test is for: `av` prints
+one line per change, and the single-site rungs `aw` and `ac` say which site was
+the bad one if a crash is still there — the reconcile is the one whose frame
+the reports pointed at.
+
+## 8. The units the flag is allowed to change
+
+The mode file grew a third group of letters after the rung and the sites, and
+the reason is that the two sites are not the only units they can reach. The
+watcher's unit is whatever `0x468460`'s GUID lookup returned, with no player
+gate in front of the call, so a creature whose row's sheathe byte changed reaches
+it too; the reconcile is reached only after its own `IsActivePlayerUnit` said
+no, so it is the units the client has no player for. `KindOk`, `UnitClass` and
+`LimitRoom` are what the flag decision now runs:
+
+- `KindOk` reads the setter's own player test — bit 4 of `[[unit+8]+8]`, the
+  `shr edx,4 / test dl,1` at `0x611d04`. Default is the player kinds, `p` any
+  kind, `k` only the ones with the bit clear, and the three are mutually
+  exclusive in the file, with `p` and `k` together meaning `p`.
+- `UnitClass` reads the class byte the way the setter reads it for its ranged
+  test at `0x611d12`: `mov eax,[esi+0x110]` is the fields object and `movzx
+  eax, byte [eax+0x79]` is the index into the client's `ChrClasses` rows at
+  `0xc0def4`. Confirmed against the real client's bytes, and it is why a `#`
+  list is spelled in class ids and not in names: ids are what the client compares.
+  A creature's class byte is whatever its fields object happens to hold, so a
+  class list over `k` is a test tool, not a setting to ship.
+- `LimitRoom` counts **distinct unit pointers** per launch, so one unit that
+  sheathes ten times is one unit and a busy unit never starves because of the
+  cap. `G_ANIM_MAX 128` is how many the mod can remember, and a mode file asking
+  for more is clamped to it and logged.
+- the counters `g_refused_kind`, `g_refused_class`, `g_refused_limit` and
+  `g_animated_n` are only ever written from C — the landing reads them, C writes
+  them, so they do not need `volatile` like the flags do — and `LogTally` prints
+  them every 256 visits when verbose, so a long run's tail says which units a run
+  was even allowed to touch. Refusal counters that stay at 0 with a non-zero
+  visit count mean the gates are not what stopped the animation.
