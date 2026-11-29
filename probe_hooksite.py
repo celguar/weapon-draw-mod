@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+r"""
+probe_hooksite.py -- re-check the sheathe.dll hook sites on a real 1.12.1 client.
+
+sheathe.dll refuses to patch unless the bytes at its hook addresses match what
+benilla-re documented for build 5875, so this script is the build-time sanity
+check behind that rule: it prints the prologue, the pinned call window and the
+setter call of every function the mod touches, asserts the expected bytes, and
+proves that all the clients you point it at carry IDENTICAL .text at the
+addresses the mod uses (a Turtle-Wow flavor and a vanilla copy take the same
+patch because their code is the same).
+
+Usage
+    python probe_hooksite.py [<WoW.exe> ...]  (default: the WoW.exe list in
+                                              probe_hooksite.local.txt, else the
+                                              SHEATHE_PROBE_EXES ';' list)
+
+What it prints
+    Per client: imagebase, the .text section map, and for every pinned address
+    the raw bytes plus capstone's disassembly, so you can see the instruction
+    boundaries and where the 5-byte E9 rel32 cut lands. It also walks each
+    hooked function one instruction at a time from its own entry and requires
+    each E9 address AND each resume address to be one of those starts, which is
+    the other half of the rule: pinning the right bytes at an address that is
+    the middle of an instruction is as wrong as pinning the wrong ones. And it
+    resolves each site's E8 and requires the call to land on the setter at
+    0x611cf0, the same check mod.c makes before it writes anything.
+
+Exit code 0 = every expected byte sequence matched on every client. Non-zero
+means one of them is not the build the mod was written for, and the mod would
+log a refusal rather than patch it.
+"""
+
+import sys
+import os
+import re
+from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+import pefile
+
+# Addresses are absolute virtual addresses for a client loaded at its imagebase
+# (0x400000 for these exes; there is no ASLR on this PE, so the benilla-re
+# convention -- absolute VA, and inside .text the file offset is VA itself --
+# applies here unchanged).
+SITES = [
+    ("watcher of the server's sheathe byte, prologue", 0x604C70, 0x40),
+    ("watcher: the pinned pushes, the mov ecx and the call", 0x604CA0, 0x11),
+    ("animation reconcile, prologue", 0x5FDF80, 0x30),
+    ("reconcile: the pinned pushes, the mov ecx and the call", 0x5FE167, 0x11),
+    ("the sheathe setter 0x611cf0, its refusal gates", 0x611CF0, 0x60),
+    ("ApplySheatheChange (the instant half)", 0x611770, 0x30),
+    ("AnimateSheatheChange (the animated half)", 0x611B60, 0x40),
+    ("the manual toggle (the only instant 0 in the client)", 0x5EB480, 0x40),
+    ("OnSheatheEvent ($SHL / $SHR: weapon move + sound)", 0x5FFB10, 0x30),
+    ("PlaySheatheSound", 0x458530, 0x30),
+    ("IsActivePlayerUnit (the thiscall the page's stub jumps to)", 0x5FA6D0, 0x20),
+]
+
+# What mod.c verifies at runtime before it writes the E9. The first two windows
+# are the whole pinned 7 bytes at each hook: push send / push instant / push
+# state / mov ecx,<this>. The hook's 5 bytes are the three pushes, and the
+# landing's resume is the mov ecx two bytes later, which the hook never touches.
+EXPECT = {
+    0x604CA0: bytes.fromhex("6a 00 6a 01 51 8b c8".replace(" ", "")),
+    0x5FE167: bytes.fromhex("6a 01 6a 01 50 8b ce".replace(" ", "")),
+    # push ebp / mov ebp,esp / mov eax,[ebp+0xc] / mov ecx,[ebp+8]
+    0x604C70: bytes.fromhex("55 8b ec 8b 45 0c 8b 4d 08".replace(" ", "")),
+    # push ebp / mov ebp,esp / push ecx / push ebx / push esi / push edi
+    0x5FDF80: bytes.fromhex("55 8b ec 51 53 56 57 8b f1".replace(" ", "")),
+    # the call opcode itself, at both sites: the pinned window ends in a call
+    0x604CA7: bytes.fromhex("e8"),
+    0x5FE16E: bytes.fromhex("e8"),
+}
+
+# The two functions this mod hooks, and where each hook and resume sits inside
+# them. These are the addresses the E9 gets written at and the addresses it
+# returns to, so all four have to be instruction starts.
+HOOKS = [
+    # (function, window to sweep, (hook, resume, call) for that function)
+    (0x604C70, 0x60, (0x604CA0, 0x604CA5, 0x604CA7)),
+    (0x5FDF80, 0x230, (0x5FE167, 0x5FE16C, 0x5FE16E)),
+]
+
+# The setter both sites call: mod.c resolves every site's E8 and refuses a site
+# whose call lands anywhere else.
+SETTER = 0x611CF0
+
+# Which clients to read when the command line names none is a fact about the
+# machine, not about this project: the pinned windows and the instruction
+# boundaries below are the contract, and any 1.12.1 client that carries them
+# takes the same patch. So no game folder is spelled out in this file. The
+# clients come, by precedence, from the command line, then LOCAL_EXES (one
+# WoW.exe per line, a leading # comments), then ENV_EXES as a ';' list.
+LOCAL_EXES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "probe_hooksite.local.txt")
+ENV_EXES = "SHEATHE_PROBE_EXES"
+
+
+def default_exes():
+    """The machine's own client copies: LOCAL_EXES if it is there, else ENV_EXES."""
+    hit = []
+    if os.path.isfile(LOCAL_EXES):
+        with open(LOCAL_EXES, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    hit.append(line.strip('"'))
+    if not hit:
+        for piece in os.environ.get(ENV_EXES, "").split(";"):
+            piece = piece.strip().strip('"')
+            if piece:
+                hit.append(piece)
+    return hit
+
+
+def whole_text(pe, data):
+    """A client's whole .text, as (first absolute address, bytes)."""
+    for sec in pe.sections:
+        if sec.Name.rstrip(b"\0") == b".text":
+            return (pe.OPTIONAL_HEADER.ImageBase + sec.VirtualAddress,
+                    data[sec.PointerToRawData:sec.PointerToRawData + sec.SizeOfRawData])
+    return None
+
+
+# the functions sheathe.dll reads or writes near, used only to say whether two
+# copies of the client differ anywhere a patch would care about.
+SPANS = [(0x604C70, 0x600), (0x5FDF80, 0x400), (SETTER, 0x200),
+         (0x5FFB10, 0x200), (0x458530, 0x200), (0x5FA6D0, 0x200)]
+
+
+def read_at(pe, data, va, length):
+    """Raw bytes at a virtual address, and the section that really owns it.
+
+    pefile reports a section's VirtualAddress relative to the imagebase, so the
+    absolute address the caller names is put into that space before the
+    comparison: comparing an absolute 0x604c70 against a relative 0x1000 makes
+    .data the first section that "contains" a .text address, which is a wrong
+    label the offset arithmetic then papers over.
+    """
+    rel = va - pe.OPTIONAL_HEADER.ImageBase
+    for sec in pe.sections:
+        if sec.VirtualAddress <= rel < sec.VirtualAddress + max(sec.SizeOfRawData,
+                                                               sec.Misc_VirtualSize):
+            off = rel - sec.VirtualAddress + sec.PointerToRawData
+            return data[off:off + length], sec
+    raise SystemExit("address %#x is not inside any section" % va)
+
+
+def main(argv):
+    exes = argv or default_exes()
+    if not exes:
+        print("no clients to probe: name them on the command line (python probe_hooksite.py"
+              " <WoW.exe> ...), or put one WoW.exe per line in 'probe_hooksite.local.txt'"
+              " beside this script, or set SHEATHE_PROBE_EXES as a ';' separated list")
+        return 1
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    texts = {}
+    whole = {}
+    bad = 0
+    for path in exes:
+        pe = pefile.PE(path)
+        exe_bytes = open(path, "rb").read()
+        # what the client says it is. Information only: sheathe.dll decides by
+        # the pinned bytes, and a client that agrees with them takes the patch
+        # whatever its banner says.
+        banner = re.findall(rb"Build \d{3,5} \([^)]*\)", exe_bytes)
+        print("== %s  imagebase %#x  banner %s"
+              % (path, pe.OPTIONAL_HEADER.ImageBase,
+                 (banner[0].decode("ascii", "replace") if banner else "none found")))
+        whole[path] = whole_text(pe, exe_bytes)
+        for name, va, length in SITES:
+            data, sec = read_at(pe, exe_bytes, va, length)
+            texts[(name, va)] = data
+            print("   %#x  %s  sec %s" % (va, name, sec.Name.rstrip(b"\0").decode()))
+            print("     bytes: %s" % " ".join("%02x" % b for b in data))
+            for ins in md.disasm(data, va):
+                print("     %#010x: %-22s %s %s" % (ins.address, ins.bytes.hex(),
+                                                    ins.mnemonic, ins.op_str))
+        for va, want in EXPECT.items():
+            got, _ = read_at(pe, exe_bytes, va, len(want))
+            if got != want:
+                bad += 1
+                print("   MISMATCH at %#x: want %s got %s" % (va, want.hex(), got.hex()))
+        # the other half of what a hook needs: not the bytes but the BOUNDARIES.
+        # Every address this mod puts an E9 at, and every address it resumes at,
+        # has to be where the client itself starts an instruction -- a resume in
+        # the middle of an operand is a silent wrong program that crashes later.
+        for fn, span, need in HOOKS:
+            win, _ = read_at(pe, exe_bytes, fn, span)
+            starts = set()
+            for ins in md.disasm(win, fn):
+                starts.add(ins.address)
+            print("   instruction starts from %#x over %#x bytes: %s"
+                  % (fn, span, " ".join("%#x" % v for v in sorted(starts))))
+            hook_at, resume_at, call_at = need
+            for va, why in ((hook_at, "E9 store"), (resume_at, "landing resume"),
+                            (call_at, "the client's own call")):
+                if va not in starts:
+                    bad += 1
+                    print("   %s of %#x is NOT an instruction start here: an E9 or a"
+                          " resume there would run the middle of an instruction" % (why, va))
+            # the call the resume runs: mod.c resolves the rel32 and compares it
+            # against the setter, and refuses the site when they disagree.
+            raw, _ = read_at(pe, exe_bytes, call_at, 5)
+            if raw[:1] == b"\xe8":
+                rel = int.from_bytes(raw[1:5], "little", signed=True)
+                target = (call_at + 5 + rel) & 0xFFFFFFFF
+                if target != SETTER:
+                    bad += 1
+                    print("   the call at %#x resolves to %#x, not the setter at %#x"
+                          % (call_at, target, SETTER))
+            else:
+                bad += 1
+                print("   the byte at %#x is %s, not e8" % (call_at, raw[:1].hex()))
+    # the whole point of the check: the mod pins bytes, not client versions, so
+    # any two clients whose pinned windows agree take the same patch
+    uniq = set(texts.values())
+    print("clients %d  distinct pinned windows %d of %d" % (len(exes), len(uniq), len(texts)))
+    # and more than the pinned windows: the whole .text, so a reader can see how
+    # far apart two copies are and whether that spread touches anything here.
+    for path in exes[1:]:
+        a, b = whole[exes[0]], whole[path]
+        if a is None or b is None:
+            print("   %s has no .text section to compare" % path)
+            continue
+        if a[0] != b[0] or len(a[1]) != len(b[1]):
+            bad += 1
+            print("   %s's .text starts at %#x for %d bytes, the first client's at %#x for"
+                  " %d: the two clients are not the same layout"
+                  % (path, b[0], len(b[1]), a[0], len(a[1])))
+            continue
+        runs = []
+        for i in range(len(a[1])):
+            if a[1][i] != b[1][i]:
+                if runs and i == runs[-1][1]:
+                    runs[-1][1] = i + 1
+                else:
+                    runs.append([i, i + 1])
+        print("   %s: .text differs from %s in %d run(s)"
+              % (path, exes[0], len(runs)))
+        for r in runs[:20]:
+            print("     %#x..%#x  first client %s   this one %s"
+                  % (a[0] + r[0], a[0] + r[1],
+                     " ".join("%02x" % x for x in a[1][r[0]:min(r[1], r[0] + 8)]),
+                     " ".join("%02x" % x for x in b[1][r[0]:min(r[1], r[0] + 8)])))
+        for lo, span in SPANS:
+            inside = [r for r in runs if lo <= a[0] + r[0] < lo + span]
+            if inside:
+                bad += 1
+                print("     a difference falls inside %#x..%#x, a function this mod reads:"
+                      " the two clients are not the same code there"
+                      % (lo, lo + span))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
