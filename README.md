@@ -22,7 +22,7 @@ the server writes UNIT_FIELD_BYTES_2 (field 164) for a remote player
 ## The client's facts
 
 From `benilla-re`, `systems/objectlayer/sheathing.md` and
-`systems/objectlayer/unitanim.md`, and confirmed against the code of two real
+`systems/objectlayer/unitanim.md`, and confirmed against the code of three real
 `Build 5875` clients (see the table below). A unit's sheathe state is byte 0 of
 `UNIT_FIELD_BYTES_2` (field 164): 0 away, 1 melee, 2 ranged. The client's own
 copy is `unit+0xd40` with the one before it at `unit+0xd3c`, and the setter is
@@ -136,6 +136,7 @@ version 5.0"`) and a 32-bit DLL already carries the subsystem the client loads.
 | `verify_dll.py` | reads the tables and the slot defines out of `src/mod.c`, then checks them in the linked image: the detours' epilogues, the landings disassembled straight out of `.rdata`, the esp walk, the pins |
 | `probe_hooksite.py` `probe_hooksite.local.txt` | the same pinned windows against a real `WoW.exe`: the bytes, capstone's instruction boundaries, and every E9/resume address proven to be an instruction start |
 | `notes.md` | how the sites were found, and what was ruled out on the way |
+| `addon\SheatheTest\` | the debug addon: `/sheathe`, the readout frame, and the key bindings — what the mod's five CVars turn into in game |
 
 ## Hook contract
 
@@ -233,14 +234,59 @@ made up, and a `current` that is not one of the three states is called out
 separately. It returns `EXCEPTION_CONTINUE_SEARCH`, so the client's own reporter
 still writes its usual `Errors\*.txt` afterwards.
 
+## In-game controls (`sheatheLoaded`, `sheatheAnim`, `sheatheUnits`, `sheatheStats`, `sheatheNote`)
+
+A 1.12 addon has exactly one way to reach a `.dll`: the CVar. Its Lua cannot call
+an exported function and cannot open a file, and `SetCVar` is the only thing an
+addon writes that a `.dll` can read back. So the `.dll` registers the CVars
+itself, with the client's own `RegisterCVar` at `0x63db90` about a second after
+the client's Lua has been up — registering from the `.dll` and not from the addon
+is what lets the addon ask "is this mod loaded" at all, because `GetCVar` of a
+name the client never registered raises a Lua error, and it is what makes the
+game's Defaults button answer with this mod's own values. `comfyatmosphere` is
+the working shape of that contract on this very client and its pins are copied
+here: `0x63dec0` the lookup, `0x63db90` the register, `0xc4edb8` the table's hash
+mask (still `-1` until the table exists), `0x7040d0` the Lua state getter over
+`0xceef74`, and the value string at `+0x20` in the CVar struct, re-read every
+poll because `SetCVar` replaces the string.
+
+| CVar | direction | what it is |
+| --- | --- | --- |
+| `sheatheLoaded` | read by the addon | `1`: its only purpose is to exist, so the addon's probe can tell "the mod is loaded and its channel registered" from "the mod is not there" |
+| `sheatheAnim` | read by the mod | `1` or `0`: whether the flag may change this run. The rung's only live part — a run that is installed can still be told to keep the stock at-once change, from in game |
+| `sheatheUnits` | read by the mod | the mode file's own grammar (`p`, `k`, `#1,8,11`, `x40`, `v`), so the letters mean the same thing here as in `sheathe-mod.mode`; empty means "back to what the mode file asked for", which the mod keeps as a snapshot |
+| `sheatheStats` | written by the mod | the run's whole state, one padded line: `mode=;hooks=;anim=;units=;visits=;refused=;different=;flags=;lua=;page=` |
+| `sheatheNote` | written by the mod | one line at a time, `<number> <text>`: the number only moves when there is something new to say, so the addon can tell a new note from the same one |
+
+The two written channels are filled **inside the client's own string**, in place,
+and only while that string is still the width it was registered with — 400 and
+200 characters. That is why the reads and writes go through
+`ReadProcessMemory`/`WriteProcessMemory` on our own process rather than a bare
+dereference: this file is built without `/EHa`, so a bare read of an address that
+stopped being there would fault inside the sheathe machinery, and the length of a
+wild pointer's string must not decide how many bytes get written. The client saves
+a CVar to `Config.wtf` once it differs from its registered default and reads a
+saved one back trimmed, so from the second login on those two strings come back
+short: the mod then refuses to write them and says so once in the log
+(`controls: the sheatheStats string holds 137 characters, not the 400…`), and the
+addon's `Channel` hands the width back with `SetCVar` so the next poll writes a
+line again.
+
+The controls are read at the moment a sheathe change happens, because the mod has
+no per-frame hook — it hooks the sheathe machinery, not the renderer. That is why
+every control here takes effect at the **next** change, and why `addon\SheatheTest\`
+is built around the landing counter rather than around a button: a crowded city
+answers in milliseconds and a lone stand answers never, which is the same fact the
+log's "the landings ran N times" line carries.
+
 ## What this machine produces
 
 Both build paths were run and both images verified:
 
 ```
-build\Release\sheathe.dll  142848 bytes  imagebase 0x10000000  machine 0x14c
-out\sheathe.dll            142336 bytes  imagebase 0x14000000  machine 0x14c
-   export Load (ordinal 1)          imports: kernel32.dll only
+build\Release\sheathe.dll  150016 bytes  imagebase 0x10000000  machine 0x14c
+out\sheathe.dll            147968 bytes  imagebase 0x14000000  machine 0x14c
+   export Load at RVA 0x1ab0 / 0x1a50 (ordinal 1)   imports: kernel32.dll only
    k_landing_watcher   38 bytes in .rdata, tail c3
    k_landing_reconcile 38 bytes in .rdata, tail c3
    k_stub_active       11 bytes in .rdata, tail e9 to the client's IsActivePlayerUnit
@@ -269,48 +315,76 @@ exported `Load` on the main thread later). `DllMain` installs nothing, so a
 loader that never calls `Load` leaves no log lines at all — which is what a run
 with no log means.
 
+The debug addon is separate: copy `addon\SheatheTest` into the client's `AddOns`
+folder next to `WoW.exe`, so the client finds `SheatheTest\SheatheTest.toc`. It
+does nothing the mod is not already doing — it turns the mod's five CVars into a
+`/sheathe` command, a readout and key bindings, and it pads the two written
+channels back to the width the mod writes into. With the addon absent, the mode
+file is the whole setting and the log is the whole readout.
+
 `Load` returns 0 when the mod is installed and non-zero when it refused.
 
 ## Checked against real clients
 
-Two `WoW.exe` copies on this machine carry the banner `Build 5875 (Sep 19 2006
-20:32:39)` and were checked with `probe_hooksite.py`, which exits 0 for both:
+Three `WoW.exe` copies on this machine carry the banner `Build 5875 (Sep 19 2006
+20:32:39)` and were checked with `probe_hooksite.py`, which exits 0 for all three
+and ends with `clients 3  distinct pinned windows 11 of 11`:
 
 ```
 I:\code\wow\turtle\1_17_2\tools\SetupScript\Patch_1.17.0\WoW.exe
    4,907,008 bytes  sha256 9013b0c0f1fcfe200b8556d276c86d03e419597be1c42d660ebf43c3f38adc6e
 I:\code\wow\turtle\1_17_2\tools\SetupScript\Patch_1.17.1\WoW.exe
    4,907,008 bytes  sha256 cb1f3b12d7ee88ffc302855fff940a5ca34f96d910ea0b8a55b18d3eef9319dd
+G:\Games\twmoa_1181\WoW.exe
+   4,907,008 bytes  sha256 43a397a8e413bfbd2d43012d9c3ed59662baf099fc93c88f95f1a686f9efa07b
    imagebase 0x400000  .text va 0x1000 = file 0x1000, size 0x3fe000
 ```
 
-For both, every pinned window matched: the nine-byte prologues of `0x604c70`,
+For all three, every pinned window matched: the nine-byte prologues of `0x604c70`,
 `0x5fdf80` and the setter, the seven-byte call windows at `0x604ca0` and
 `0x5fe167`, and each site's `E8` resolving to the setter at `0x611cf0`. Capstone
 proves that the hook address, the resume address and the call address are
 instruction starts in both functions, so the five-byte overwrite cannot begin in
-the middle of an instruction. The two files' `.text` differs in **one byte out of
-`0x3fe000`**, at `0x5b2122` (`9e` against `bc`), far from the watcher at
-`0x604c70`, the reconcile at `0x5fdf80`, the setter at `0x611cf0`, the toggle at
-`0x5eb480` and the sound path at `0x458530`: the code that decides is identical in
-both.
+the middle of an instruction, and the walk from `0x5fdf80` over `0x230` bytes
+contains `0x5fe167 0x5fe16c 0x5fe16e` in all three copies.
+
+`.text` compared byte by byte: the 1.17.1 copy differs from the 1.17.0 copy in
+**one run of one byte**, at `0x5b2122` (`9e` against `bc`). The `G:\Games\twmoa_1181`
+copy — the one the mod was actually installed on — differs in **68 runs, 305 bytes
+altogether**, and those are other mods' work: `E9` jumps into other mods' code,
+`90` padding, and `CC`-filled slots that have been filled in. What matters is that
+none of them touches the window that decides sheathing: the whole span
+`0x5fa6d0..0x611d6c`, which covers `IsActivePlayerUnit`, both hook sites and the
+setter and its refusal gates, is byte-identical to the 1.17.0 copy, so this mod's
+five bytes are the only ones anyone has taken at that call.
 
 ## Honest limits
 
-- These two copies are the build the mod is written for, but they are **not
+- These three copies are the build the mod is written for, but they are **not
   byte-identical to a stock retail `WoW-1.12.1.5875.exe`**: they are 4,907,008
   bytes against the reference copy's 4,775,986, and the extra is sections a stock
   copy does not carry (`.sxdata`, `.rsrc`, `.tdata`). The mod is gated on the
   bytes at the hook sites, not on file size or hash, so a stock copy whose sites
   match installs; one whose sites do not refuses and says which window
   disagreed.
-- Nothing here has been run in a client. The mod's own claim is that one argument
-  of one call changed; the animation and the sound that follow are the client's,
-  and the only way to confirm them is a run and the log.
+- No run of the current image has been checked in game yet. Two installs of an
+  earlier image were made on the `G:\Games\twmoa_1181` client and both ended in a
+  `0xc0000005` at address `0`, reading address `0`: the landing's return slot was
+  an assembled `push 0` instead of the resume address, so the landing returned to
+  nothing (see `notes.md` §7). That is fixed and `verify_dll.py` now reads the two
+  resumes back out of the page, but the claim that one argument changed is still
+  only confirmed by a run and its log.
 - The reconcile hook fires whenever an animation is requested, so rung `a` animates
   a remote player at animation-request time as well as at the server's byte
   change; whether that is the moment a given client's own animation policy wants
   is a question for a run, not something these files settle.
+- The stats and note channels stop being writable on a client that has no addon:
+  the client saves a CVar to `Config.wtf` once it differs from its registered
+  default and reads the saved one back trimmed, so from the second login on those
+  strings are shorter than 400 and 200 and the mod refuses to write into them. The
+  log says why once per channel, and `addon\SheatheTest\` pads them back. The two
+  control CVars (`sheatheAnim`, `sheatheUnits`) have no such limit: the mod only
+  reads them.
 - State 2 (ranged) stays refused for Paladin, Shaman and Druid, because that is
   the setter's own rule — the class test `mov eax,[esi+8]` / `mov edx,[eax+8]` /
   `shr edx,4` / `test dl,1` and the relic-slot test `cmp dword [eax+0x40],0` are

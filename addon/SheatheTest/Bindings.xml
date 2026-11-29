@@ -1,0 +1,20 @@
+<Bindings>
+	<Binding name="SHEATHETEST_PROBE" header="SHEATHETEST">
+		SheatheTest_Command("probe");
+	</Binding>
+	<Binding name="SHEATHETEST_STATS">
+		SheatheTest_Command("stats");
+	</Binding>
+	<Binding name="SHEATHETEST_ON">
+		SheatheTest_Command("on");
+	</Binding>
+	<Binding name="SHEATHETEST_OFF">
+		SheatheTest_Command("off");
+	</Binding>
+	<Binding name="SHEATHETEST_WATCH">
+		SheatheTest_Command("watch");
+	</Binding>
+	<Binding name="SHEATHETEST_RESET">
+		SheatheTest_Command("reset");
+	</Binding>
+</Bindings>

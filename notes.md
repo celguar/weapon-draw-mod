@@ -176,13 +176,15 @@ are not is byte-identical to a stock retail copy — see below.
 - the whole `.text` is compared between the copies. Between the two `Patch_1.17.x`
   copies the only difference is one byte in `0x3fe000` at `0x5b2122`, `9e` against
   `bc`. The third copy, `G:\Games\twmoa_1181\WoW.exe`, the client the crashing
-  launch ran, differs from the first in 68 runs — but every one of them is at or
-  below `0x5b2123`, and the highest is that same byte. Runs like `e8 ed 5a 00`
-  against `e9 13 21 90` at `0x404100` and `0x46abc4` are other mods' patches: that
-  folder holds `VanillaFixes.exe`, `VfPatcher.dll` and `twloader.dll`, and the
-  patcher rewrote call sites in lower code. Nothing in the sheathe machinery, from
-  `0x5fa6d0` to `0x611d6c`, differs between the three: the crashing client's
-  watcher, reconcile, setter and toggle are the bytes the mod was written for.
+  launch ran, differs from the first in **68 runs, 305 bytes**, and they reach up
+  to `0x7e5b8f`, not down to `0x5b2123`: runs like `e8 ed 5a 00` against `e9 13 21
+  90` at `0x404100` and `0x46abc4` are other mods' patches — that folder holds
+  `VanillaFixes.exe`, `VfPatcher.dll` and `twloader.dll`, and the patcher rewrote
+  call sites across `.text`, including two `CC`-filled slots at `0x755d15` and
+  `0x755ddc` that are now code. What matters is the window: of those 68 runs, **none
+  overlaps `0x5fa6d0..0x611d6c`**, which is `IsActivePlayerUnit`, both hook sites,
+  the setter and its gates. So the crashing client's sheathe machinery is the bytes
+  the mod was written for, and no other mod has taken the five bytes this one takes.
 - and the boundary walk still answers for it: capstone's instruction starts over
   `0x5fdf80` for `0x230` bytes contain `0x5fe167`, `0x5fe16c` and `0x5fe16e` in
   all three, so the five-byte overwrite begins on an instruction boundary and the
@@ -320,3 +322,62 @@ no, so it is the units the client has no player for. `KindOk`, `UnitClass` and
   them every 256 visits when verbose, so a long run's tail says which units a run
   was even allowed to touch. Refusal counters that stay at 0 with a non-zero
   visit count mean the gates are not what stopped the animation.
+
+## 9. The in-game control channel, and what an addon can and cannot do
+
+The question the mode file leaves open is what an addon can drive at all. In 1.12
+there is exactly one channel: the CVar. A vanilla addon's Lua cannot call an
+exported `.dll` function — the client's Lua function table at `0x83dee0` holds the
+client's own functions, and there is no way from Lua to add a foreign one — and it
+cannot open a file. `SetCVar` is the only thing an addon writes that a `.dll` can
+later read. `comfyatmosphere` is the working proof of that contract on this exact
+client, 1.12.1 build 5875, so its numbers are copied rather than re-derived:
+
+| what | where | why it is known |
+| --- | --- | --- |
+| the CVar lookup | `0x63dec0` | the sibling calls it with a name and treats **0** as "unknown or not registered", which is what makes the addon's `HasCVar` probe work |
+| the CVar register | `0x63db90` | `ret 0x18`, eight arguments, `category 9`, `arg5 0`; the sibling registers five of its own names from the `.dll` this way and the game's Defaults button answers with the `.dll`'s defaults |
+| the table's hash mask | `0xc4edb8` | still `-1` until the CVar table exists, so "the table is ready" is one dword read |
+| the Lua state getter | `0x7040d0` = `mov eax,[0xceef74]; ret` | the sibling never registers CVars before that pointer has been non-zero for a second, and says a login screen that is not up means Lua is not up |
+| a CVar's value string | struct `+0x20` | the same slot the client's Lua `GetCVar` at `0x488ba0` reads, and it is re-read every poll because `SetCVar` **replaces** the string instead of editing it |
+
+What is different here, and why it still works: comfyatmosphere is a render mod, so
+it already has a per-frame hook and polls its CVars once a frame. This mod hooks
+the sheathe machinery, so `PollControls` runs at the top of `Decide` — at the
+moment a sheathe change happens — and the only bounded wait is on rung `n`, where
+nothing is hooked and `Decide` therefore never runs: without that wait a rung-`n`
+run would register nothing and the addon would answer "the mod is not loaded" when
+the mod is loaded and simply idle. The wait is 2 s and prints a line when Lua never
+came up, so a rung-`n` run's log answers whether the channel exists at all.
+
+The two channels the `.dll` writes (`sheatheStats` 400, `sheatheNote` 200) are
+filled **inside the client's own string**, and only while it is still exactly that
+width. comfyatmosphere proves that this is what the client keeps — it pads its
+defaults with spaces and writes in place — and it also proves the failure mode: the
+client saves a CVar to `Config.wtf` only when it differs from its registered
+default, and a saved string comes back **trimmed** at the next login, so the width
+check is what refuses the write from that login on. This file adds a once-per-
+channel log line for that refusal, because a run whose in-game readout silently
+stopped has to say why in the log.
+
+The discipline the sibling uses for those reads and writes is `__try`/`__except`
+around a bare dereference; this repo's flags are `/TC /O2 /W3 /MT` with no
+`/EHa`, so SEH would be a C2275 error rather than a guard, and the guard instead is
+the idiom this file already has: `ReadProcessMemory`/`WriteProcessMemory` on
+`GetCurrentProcess()`, which cannot fault and answers with the byte count it moved.
+`CvarValue` reads 64 bytes to get the length, and only when a caller asks for a
+fixed width does it read `width + 1` and require the whole thing: the width is what
+an in-place write below is bounded by, so a length guessed from a wild pointer
+could never decide how many bytes get written into the client's heap.
+
+The addon, `addon\SheatheTest\`, is what the channel turns into in game: `/sheathe`
+with `probe`, `stats`, `watch [seconds]`, `on`, `off`, `units <grammar>`, `reset`,
+`note`, a readout frame refreshed four times a second from `sheatheStats`, notices
+drained from `sheatheNote` once per sequence number, and key bindings through
+`Bindings.xml` with the `header=` label from `BINDING_HEADER_SHEATHETEST`. The
+addon only uses its own globals plus `GetCVar`/`SetCVar` — the same shape as the
+sibling's — and `HasCVar` is a `pcall`, which is what separates "the mod is not
+loaded" from "the mod is loaded and its channel refused". Nothing here has been
+run in a client yet: the addon's Lua is written against the sibling's proven
+idioms, and the first run's `/sheathe probe` line and the log's
+`controls: %u CVars registered…` line are the test.

@@ -178,6 +178,11 @@
  *   `v` turns the diagnostic logging on: one line per sheathe change, and a
  *   tally every 256 times a landing ran.
  *
+ *   The same grammar is also read from the client's own CVar at runtime, so an
+ *   addon can change the units and turn the animation off in game; see the
+ *   header of the in-game control channel further down for how the two are
+ *   kept from disagreeing.
+ *
  *   So `a` animates both sites for player units, `aw` only the watcher, `akv`
  *   only the creatures with per-change lines, `ac#1,8,11x40` the reconcile for
  *   warriors, mages and druids, forty units at most.
@@ -394,6 +399,7 @@ static DWORD g_class_mask;        /* '#ids': bit (class id) set, 0 means no list
 static DWORD g_unit_limit;        /* 'x<n>': most distinct units, 0 means no cap */
 static int g_want_watcher;        /* which sites this mode asked for       */
 static int g_want_reconcile;
+static int g_anim_allowed = 1;    /* the rung and the in-game control agree */
 static int g_ready;               /* the landings are live: set after install */
 static unsigned char *g_page;     /* the executable page holding the landings */
 static unsigned char *g_stub_watcher;   /* this run's landing for each site  */
@@ -570,6 +576,9 @@ static void LogTally(void)
  * asked for, so the phrase builder is declared here and defined beside the
  * install line, after the addresses the install line prints. */
 static void DescribeUnits(char *out, unsigned n);
+
+/* Defined after Load, which is where the rung-n path needs it. */
+static void WaitForControls(DWORD budget_ms);
 
 /* --------------------------------------------------- the landing page ***/
 
@@ -879,6 +888,633 @@ static int PatchHook(DWORD hook_at, DWORD site, const unsigned char *pin, char w
     return 1;
 }
 
+/* ------------------------------------------------- the mode grammar *******/
+
+/* The mode grammar in one function, so the mode file and the in-game control
+ * described below cannot drift apart: the same letters mean the same thing in
+ * both. `allow_rung` and `allow_sites` say whether this string may carry them
+ * at all, which is how the in-game control is kept from asking for something
+ * that was already decided while the client was starting -- which sites get
+ * hooked is a decision the install makes once, and nothing later can unhook a
+ * site. `src` is the name the log lines print for where the text came from. */
+static void ParseGrammar(const char *buf, size_t n, int allow_rung, int allow_sites,
+                         const char *src)
+{
+    size_t i;
+    char want_mode;
+    int seen_rung;
+    int verbose, all_units, creature_only;
+    int pick_watcher, pick_reconcile;
+    DWORD class_mask, limit;
+    unsigned id, digits;
+    char msg[256];
+
+    want_mode = 'f';
+    seen_rung = 0;
+    verbose = 0;
+    all_units = 0;
+    creature_only = 0;
+    class_mask = 0u;
+    limit = 0u;
+    pick_watcher = 0;
+    pick_reconcile = 0;
+
+    for (i = 0; i < n; i++) {
+        if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == ' ' || buf[i] == '\t')
+            continue;
+        if (allow_rung && !seen_rung
+            && (buf[i] == 'n' || buf[i] == 's' || buf[i] == 'a' || buf[i] == 'f')) {
+            want_mode = buf[i];
+            seen_rung = 1;
+            continue;
+        }
+        if (allow_sites && seen_rung && (buf[i] == 'w' || buf[i] == 'c')) {
+            if (buf[i] == 'w')
+                pick_watcher = 1;
+            else
+                pick_reconcile = 1;
+            continue;
+        }
+        if (buf[i] == 'p') {
+            all_units = 1;
+            continue;
+        }
+        if (buf[i] == 'k') {
+            creature_only = 1;
+            continue;
+        }
+        if (buf[i] == 'x') {
+            /* x<n>: the cap on how many different units one launch animates.
+             * The digits have to follow the x with no space, because a space
+             * is a word break for the whole string. */
+            limit = 0u;
+            digits = 0u;
+            i++;
+            while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                limit = limit * 10u + (unsigned)(buf[i] - '0');
+                i++;
+                digits++;
+            }
+            if (digits == 0u) {
+                snprintf(msg, sizeof msg, "%s: an x with no digits after it,"
+                         " so no cap", src);
+                LogMsg(msg);
+                limit = 0u;
+            } else if (limit > G_ANIM_MAX) {
+                snprintf(msg, sizeof msg, "%s: the cap x%u is more than the %u"
+                         " units the mod can remember, using %u",
+                         src, (unsigned)limit, (unsigned)G_ANIM_MAX,
+                         (unsigned)G_ANIM_MAX);
+                LogMsg(msg);
+                limit = G_ANIM_MAX;
+            }
+            i--;
+            continue;
+        }
+        if (buf[i] == '#') {
+            /* #ids: a comma-separated list of class ids, and the list ends at
+             * the first letter that is not one of them, which is what lets a
+             * cap follow it. The ids are the client's ChrClasses row indexes,
+             * the byte the setter reads at [[unit+0x110]+0x79] before its relic
+             * test, so 0 is not a class and nothing above 11 has a row. */
+            i++;
+            while (i < n) {
+                if (buf[i] == ',' || buf[i] == ' ' || buf[i] == '\t') {
+                    i++;
+                    continue;
+                }
+                if (buf[i] < '0' || buf[i] > '9')
+                    break;
+                id = 0u;
+                while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                    id = id * 10u + (unsigned)(buf[i] - '0');
+                    i++;
+                }
+                if (id == 0u || id > 11u) {
+                    snprintf(msg, sizeof msg,
+                             "%s: %u is not a class id the client's ChrClasses"
+                             " rows answer for, skipping it", src, id);
+                    LogMsg(msg);
+                    continue;
+                }
+                class_mask |= (1u << id);
+            }
+            if (!class_mask) {
+                snprintf(msg, sizeof msg, "%s: the # list named no class,"
+                         " so the units are not filtered by class", src);
+                LogMsg(msg);
+            }
+            i--;
+            continue;
+        }
+        if (buf[i] == 'v') {
+            verbose = 1;
+            continue;
+        }
+        snprintf(msg, sizeof msg,
+                 "%s: the letter %c is not a rung or a site or a unit or a"
+                 " level (n, s, a, f then w, c then p, k, v then #ids and x<n>),"
+                 " using the default rung f and reading the rest of the string",
+                 src, buf[i]);
+        LogMsg(msg);
+    }
+    if (allow_rung)
+        g_mode = Rung(want_mode);
+    g_verbose = verbose;
+    g_all_units = all_units;
+    g_creature_only = creature_only;
+    g_class_mask = class_mask;
+    g_unit_limit = limit;
+    if (allow_sites && (pick_watcher || pick_reconcile)) {
+        g_want_watcher = pick_watcher;
+        g_want_reconcile = pick_reconcile;
+    }
+}
+
+/* -------------------------------------------- the in-game control channel */
+
+/* A 1.12 addon has exactly one way to talk to a .dll: the CVar. The client's
+ * Lua cannot call an exported function and cannot open a file, and SetCVar is
+ * the only thing an addon writes that a .dll can read back. comfyatmosphere is
+ * the working shape of that contract on this very client, 1.12.1 build 5875,
+ * and it is copied here: the .dll registers the CVars itself, with its own
+ * values as the defaults, and the addon turns the ones that exist into an
+ * options panel that calls SetCVar as its controls move. Registering from the
+ * .dll, and not from the addon, is what lets the addon ask "is this .dll
+ * loaded" at all -- GetCVar of a name that was never registered raises a Lua
+ * error, so the addon adds its controls only where these exist -- and it is
+ * what makes the panel's Defaults button answer with this mod's own values.
+ *
+ * What is different here, and why it still works: comfyatmosphere is a render
+ * mod, so it polls once a frame from its hook on d3d9's Present, on the
+ * client's main thread, with no Lua running. This mod hooks the sheathe
+ * machinery, so the moment it runs any code is the moment a sheathe change
+ * happens, and that is where the controls are polled. The same thread, so the
+ * reads never race the Lua that set them -- but a control only takes effect at
+ * the next change, which is why the debug addon's command says when the mod
+ * did not answer and why a crowded city answers in milliseconds while a stand
+ * still answers never.
+ *
+ * Nothing is registered until the client's Lua has been up for a full second.
+ * The sibling project found that registering on the first frame where the CVar
+ * table existed left the client white-screened after the login screen; the
+ * wait is what an addon's RegisterCVar would have had behind it.
+ *
+ * If any of these client things is not where build 5875 keeps it, the channel
+ * turns itself off and logs why, and the sheathe hooks stay exactly as they
+ * were: an addon that finds no CVars simply finds no controls. */
+
+#define ADDR_CVAR_LOOKUP      0x63dec0u
+#define ADDR_CVAR_REGISTER   0x63db90u
+#define ADDR_CVAR_TABLE_READY 0xc4edb8u
+#define ADDR_CVAR_LUA_GETTER  0x7040d0u
+#define ADDR_CVAR_LUA_STATE   0xceef74u
+#define CVAR_CATEGORY         9u
+#define CVAR_LUA_SETTLE_MS    1000u
+#define CVAR_POLL_START_MS    2000u
+#define CVAR_VALUE_BYTES      64u
+#define CVAR_STATS_BYTES      400u
+#define CVAR_NOTE_BYTES       200u
+
+/* the bytes the sibling project validated at the same addresses on the same
+ * build; -1 is a wildcard, and the four wildcards in each of the first two
+ * heads are the absolute address of the CVar table's hash mask, which is
+ * checked against the pin below rather than skipped. The getter's wildcards
+ * are the address of the client's Lua state pointer. */
+static const int k_cvar_lookup_head[] = {
+    0x83, 0x3D, -1, -1, -1, -1, 0xFF, 0x53, 0x56, 0x57, 0x8B, 0xF9
+};
+static const int k_cvar_register_head[] = {
+    0x55, 0x8B, 0xEC, 0x51, 0x83, 0x3D, -1, -1, -1, -1, 0xFF, 0x53
+};
+static const int k_cvar_lua_head[] = {
+    0xA1, -1, -1, -1, -1, 0xC3
+};
+
+static const char *const k_cvar_names[] = {
+    "sheatheLoaded",   /* existence is the "is the mod here" probe */
+    "sheatheAnim",     /* 1 animates, 0 keeps the stock at-once change */
+    "sheatheUnits",    /* the mode file's unit grammar, and nothing else */
+    "sheatheStats",    /* written by the mod, read by the addon */
+    "sheatheNote"      /* one short line the mod leaves for the chat */
+};
+#define CVAR_COUNT ((unsigned)(sizeof k_cvar_names / sizeof k_cvar_names[0]))
+#define CVAR_LOADED  0u
+#define CVAR_ANIM    1u
+#define CVAR_UNITS   2u
+#define CVAR_STATS   3u
+#define CVAR_NOTE    4u
+
+typedef void *(*CvarLookupFn)(const char *name);
+typedef void *(*CvarRegisterFn)(const char *name, const char *help, DWORD flags,
+                                const char *dflt, void *callback,
+                                DWORD category, DWORD arg5, void *cb_arg);
+
+static unsigned char g_cvar_state;     /* 0 unchecked, 1 pinned, 2 refused */
+static unsigned char g_cvar_registered;
+static CvarLookupFn g_cvar_lookup;
+static CvarRegisterFn g_cvar_register;
+
+/* what the mode file asked for, kept so an empty in-game control means "the
+ * mode file's selection" rather than "the mod's own default" */
+static int g_file_all_units;
+static int g_file_creature_only;
+static int g_file_verbose;
+static DWORD g_file_class_mask;
+static DWORD g_file_unit_limit;
+
+/* the client's CVar structs, kept for the whole launch: the client never
+ * frees a CVar it registered, and the value string at +0x20 is re-read every
+ * poll because SetCVar replaces it */
+static DWORD g_cvar[CVAR_COUNT];
+static DWORD g_cvar_lua_since;         /* the tick the client's Lua first answered at */
+static char g_cvar_last_anim[CVAR_VALUE_BYTES];
+static char g_cvar_last_units[CVAR_VALUE_BYTES];
+static DWORD g_note_seq;
+static char g_stats_text[CVAR_STATS_BYTES + 1u];
+static char g_note_text[CVAR_NOTE_BYTES + 1u];
+
+/* the CVar's value string, read through the same guarded read the handler
+ * uses rather than walked byte by byte: the width is what the two in-place
+ * channels are written by, so the length has to come from a read that cannot
+ * fault, and a string wider than the widest channel is not one of ours. */
+static char g_cvar_probe[CVAR_STATS_BYTES + 2u];
+
+/* the two fixed channels are written inside the client's own string, so they
+ * are only writable while that string is still the width it was registered
+ * with. The client saves a CVar to Config.wtf once it differs from its
+ * default, and reads a saved one trimmed, so from the second login on the
+ * channels are short until something pads them back -- which is what the
+ * debug addon does. Each channel says this once rather than every poll,
+ * because the reason has to be in the log for a run whose readout silently
+ * stopped, and a poll line every change is a log no one can read. */
+static unsigned char g_stats_trimmed;
+static unsigned char g_note_trimmed;
+
+static int CvarHeadsOk(void)
+{
+    const int *head;
+    const unsigned char *at;
+    size_t i;
+    DWORD embedded;
+
+    at = (const unsigned char *)(size_t)ADDR_CVAR_LOOKUP;
+    head = k_cvar_lookup_head;
+    for (i = 0; i < sizeof k_cvar_lookup_head / sizeof k_cvar_lookup_head[0]; i++) {
+        if (head[i] >= 0 && at[i] != (unsigned char)head[i])
+            return 0;
+    }
+    memcpy(&embedded, at + 2u, 4u);
+    if (embedded != ADDR_CVAR_TABLE_READY)
+        return 0;
+    at = (const unsigned char *)(size_t)ADDR_CVAR_REGISTER;
+    head = k_cvar_register_head;
+    for (i = 0; i < sizeof k_cvar_register_head / sizeof k_cvar_register_head[0]; i++) {
+        if (head[i] >= 0 && at[i] != (unsigned char)head[i])
+            return 0;
+    }
+    memcpy(&embedded, at + 6u, 4u);
+    if (embedded != ADDR_CVAR_TABLE_READY)
+        return 0;
+    at = (const unsigned char *)(size_t)ADDR_CVAR_LUA_GETTER;
+    head = k_cvar_lua_head;
+    for (i = 0; i < sizeof k_cvar_lua_head / sizeof k_cvar_lua_head[0]; i++) {
+        if (head[i] >= 0 && at[i] != (unsigned char)head[i])
+            return 0;
+    }
+    memcpy(&embedded, at + 1u, 4u);
+    if (embedded != ADDR_CVAR_LUA_STATE)
+        return 0;
+    return 1;
+}
+
+/* the CVar table exists once its hash mask has been set; until then the two
+ * pinned functions walk an empty table and the wildcard bytes above them
+ * still name the mask, which is why the heads and the mask are checked
+ * together. */
+static int CvarTableReady(void)
+{
+    DWORD mask;
+
+    memcpy(&mask, (const void *)(size_t)ADDR_CVAR_TABLE_READY, 4u);
+    return mask != 0xffffffffu;
+}
+
+/* the client's Lua state pointer, read the way the sibling project reads it:
+ * it stays 0 until the login screen is up, and the registration is held off
+ * until it has been non-zero for a whole second. DWORD arithmetic, so a tick
+ * counter that wrapped still answers the right number of milliseconds. */
+static int CvarLuaSettled(void)
+{
+    DWORD lua;
+    DWORD now;
+
+    memcpy(&lua, (const void *)(size_t)ADDR_CVAR_LUA_STATE, 4u);
+    if (lua == 0u) {
+        g_cvar_lua_since = 0u;
+        return 0;
+    }
+    now = (DWORD)GetTickCount();
+    if (g_cvar_lua_since == 0u)
+        g_cvar_lua_since = now;
+    return (now - g_cvar_lua_since) >= CVAR_LUA_SETTLE_MS;
+}
+
+/* The handler's guarded one-dword read, used here for the client's CVar
+ * structs: `ReadOne` is defined with the instrument that made it worth having
+ * there, and this is its second caller. */
+static int ReadOne(const void *base, unsigned off, DWORD *out);
+
+/* the write the two fixed channels make, the partner of that read: an
+ * address that stopped being writable would otherwise fault inside the
+ * sheathe machinery, where no handler of this file gets a second chance. */
+static int ClientWrite(void *dst, const void *src, unsigned n)
+{
+    SIZE_T put = 0;
+
+    if (!WriteProcessMemory(GetCurrentProcess(), (LPVOID)(size_t)dst,
+                            (LPCVOID)src, (SIZE_T)n, &put)
+        || put != (SIZE_T)n)
+        return 0;
+    return 1;
+}
+
+/* where a CVar's value string sits and how long it is. The pointer is
+ * re-read every call because SetCVar replaces the string, and the address is
+ * only asked to look like a heap address: a client-allocated value string is
+ * not always aligned, and a byte read of an address inside a mapped page is
+ * the whole risk here, the same discipline the unit reads above use. */
+static int CvarValue(unsigned which, DWORD *str, size_t *len, unsigned want)
+{
+    DWORD at;
+    SIZE_T got = 0;
+
+    if (which >= CVAR_COUNT || g_cvar[which] == 0u)
+        return 0;
+    /* the client's CVar struct: the value string is the slot the Lua GetCVar
+     * reads at +0x20, and it is re-read every time because SetCVar replaces
+     * the string rather than editing it. Read through the same API the
+     * handler uses, so a struct that is not where it looks is refused rather
+     * than faulted inside the sheathe machinery. */
+    if (!ReadOne((const void *)(size_t)g_cvar[which], 0x20u, str))
+        return 0;
+    at = *str;
+    if (at < 0x00010000u || at >= 0x80000000u)
+        return 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(size_t)at,
+                           (LPVOID)g_cvar_probe, (SIZE_T)CVAR_VALUE_BYTES, &got)
+        || got != (SIZE_T)CVAR_VALUE_BYTES)
+        return 0;
+    g_cvar_probe[CVAR_VALUE_BYTES] = 0;
+    *len = strlen(g_cvar_probe);
+    if (*len < CVAR_VALUE_BYTES || want == 0u)
+        return 1;
+    /* no terminator in the short read, and the caller asked for a fixed width:
+     * the exact width is what an in-place write below is bounded by, so the
+     * whole string is read before that write is allowed at all. */
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(size_t)at,
+                           (LPVOID)g_cvar_probe, (SIZE_T)(want + 1u), &got)
+        || got != (SIZE_T)(want + 1u))
+        return 0;
+    g_cvar_probe[want + 1u] = 0;
+    *len = strlen(g_cvar_probe);
+    return 1;
+}
+
+static int CvarText(unsigned which, char *out, size_t n)
+{
+    size_t len;
+    DWORD str;
+
+    if (n == 0u)
+        return 0;
+    if (!CvarValue(which, &str, &len, 0u))
+        return 0;
+    if (len >= n)
+        len = n - 1u;
+    /* out of the probe, which is the bytes the guarded read above just took
+     * from the client: copying out of the client's own string again would be
+     * an unguarded read of an address this file has no control over */
+    memcpy(out, g_cvar_probe, len);
+    out[len] = 0;
+    return 1;
+}
+
+static void RegisterCVars(void)
+{
+    CvarLookupFn lookup;
+    CvarRegisterFn reg;
+    const char *dflt;
+    char anim[2];
+    void *cv;
+    unsigned i;
+    char msg[256];
+
+    /* the two fixed-width channels are padded before they are handed over,
+     * because the client keeps the string it is given and the writes below
+     * are only made while that string is still exactly this width */
+    for (i = 0; i < CVAR_STATS_BYTES; i++)
+        g_stats_text[i] = ' ';
+    g_stats_text[CVAR_STATS_BYTES] = 0;
+    for (i = 0; i < CVAR_NOTE_BYTES; i++)
+        g_note_text[i] = ' ';
+    g_note_text[CVAR_NOTE_BYTES] = 0;
+
+    lookup = (CvarLookupFn)(size_t)ADDR_CVAR_LOOKUP;
+    reg = (CvarRegisterFn)(size_t)ADDR_CVAR_REGISTER;
+    g_cvar_lookup = lookup;
+    g_cvar_register = reg;
+    anim[0] = g_anim_allowed ? '1' : '0';
+    anim[1] = 0;
+
+    for (i = 0; i < CVAR_COUNT; i++) {
+        cv = lookup(k_cvar_names[i]);
+        if (!cv) {
+            if (i == CVAR_ANIM)
+                dflt = anim;
+            else if (i == CVAR_UNITS)
+                dflt = "";
+            else if (i == CVAR_STATS)
+                dflt = g_stats_text;
+            else if (i == CVAR_NOTE)
+                dflt = g_note_text;
+            else
+                dflt = "1";
+            cv = reg(k_cvar_names[i], NULL, 0u, dflt, NULL, (DWORD)CVAR_CATEGORY,
+                     0u, NULL);
+        }
+        g_cvar[i] = cv ? (DWORD)(size_t)cv : 0u;
+        if (!cv) {
+            snprintf(msg, sizeof msg,
+                     "controls: the client's Register at %#x refused %s: that"
+                     " control does not exist in game",
+                     (unsigned)ADDR_CVAR_REGISTER, k_cvar_names[i]);
+            LogMsg(msg);
+        }
+    }
+    g_cvar_registered = 1;
+    snprintf(msg, sizeof msg,
+             "controls: %u CVars registered with the client, %.1f s after the"
+             " client's Lua came up; the addon's controls exist now",
+             (unsigned)CVAR_COUNT,
+             (double)((DWORD)GetTickCount() - g_cvar_lua_since) / 1000.0);
+    LogMsg(msg);
+}
+
+/* one short line for the chat, with a sequence number in front so the addon
+ * can tell a repeat from a new one. The client stores the string the CVar
+ * was registered with, so the write is made in place and only while the
+ * string is still the fixed width the default asked for -- an addon that
+ * ever SetCVar's it to something shorter would otherwise be written over. */
+static void WriteNote(const char *text)
+{
+    size_t len;
+    DWORD str;
+    char line[CVAR_NOTE_BYTES + 1u];
+    char msg[256];
+    unsigned used;
+
+    if (!CvarValue(CVAR_NOTE, &str, &len, CVAR_NOTE_BYTES))
+        return;
+    if (len != CVAR_NOTE_BYTES) {
+        if (!g_note_trimmed) {
+            g_note_trimmed = 1u;
+            snprintf(msg, sizeof msg,
+                     " controls: the sheatheNote string holds %d characters,"
+                     " not the %d it was registered with, so the client saved it"
+                     " trimmed and an in-place write has nowhere to go: the"
+                     " addon pads it back at this width and the next line fills"
+                     " it again",
+                     (int)len, (int)CVAR_NOTE_BYTES);
+            LogMsg(msg);
+        }
+        return;
+    }
+    g_note_seq++;
+    snprintf(line, sizeof line, "%u %s", (unsigned)g_note_seq, text);
+    used = strlen(line);
+    if (used > CVAR_NOTE_BYTES)
+        used = CVAR_NOTE_BYTES;
+    while (used < CVAR_NOTE_BYTES)
+        line[used++] = ' ';
+    /* the write, and its answer: this is the client's own heap, and a string
+     * that stopped being there between the read above and here would fault
+     * inside the sheathe machinery a bare write would not be caught in */
+    if (!ClientWrite((void *)(size_t)str, line, CVAR_NOTE_BYTES))
+        LogMsg(STAMP " controls: the note line could not be written into the"
+                     " client's CVar, so the addon's chat line is missing");
+}
+
+/* the whole state of the run in one line the addon can lay out: what is
+ * installed, what the controls said, and what the gates decided. Written in
+ * place like the note, so the addon's stats frame never waits for a new
+ * CVar. */
+static void WriteStats(void)
+{
+    size_t len;
+    DWORD str;
+    char units[128];
+    char hooks[8];
+    char line[CVAR_STATS_BYTES + 1u];
+    char msg[256];
+    unsigned used;
+
+    if (!CvarValue(CVAR_STATS, &str, &len, CVAR_STATS_BYTES))
+        return;
+    if (len != CVAR_STATS_BYTES) {
+        if (!g_stats_trimmed) {
+            g_stats_trimmed = 1u;
+            snprintf(msg, sizeof msg,
+                     " controls: the sheatheStats string holds %d characters,"
+                     " not the %d it was registered with, so the client saved it"
+                     " trimmed and the readout has nowhere to be written: the"
+                     " addon pads it back at this width and the next poll fills"
+                     " it again",
+                     (int)len, (int)CVAR_STATS_BYTES);
+            LogMsg(msg);
+        }
+        return;
+    }
+    DescribeUnits(units, sizeof units);
+    snprintf(hooks, sizeof hooks, "%c%c",
+             g_want_watcher ? 'w' : '-', g_want_reconcile ? 'c' : '-');
+    snprintf(line, sizeof line,
+             "mode=%c;hooks=%s;anim=%d;units=%s;visits=%d;refused=%d,%d,%d;"
+             "different=%d;flags=%d,%d;lua=%d;page=%x",
+             g_mode, hooks, g_anim_allowed, units, (int)g_visits,
+             (int)g_refused_kind, (int)g_refused_class, (int)g_refused_limit,
+             (int)g_animated_n, (int)g_flag_watcher, (int)g_flag_reconcile,
+             g_cvar_lua_since ? 1 : 0, (unsigned)(size_t)g_page);
+    used = strlen(line);
+    if (used > CVAR_STATS_BYTES)
+        used = CVAR_STATS_BYTES;
+    while (used < CVAR_STATS_BYTES)
+        line[used++] = ' ';
+    if (!ClientWrite((void *)(size_t)str, line, CVAR_STATS_BYTES))
+        LogMsg(STAMP " controls: the stats line could not be written into the"
+                     " client's CVar");
+}
+
+/* the knobs, applied. An empty sheatheUnits control means the mode file's
+ * selection, and a non-empty one replaces it in full, so the addon can hold
+ * one string and re-send it instead of remembering what the mode file said.
+ * The rung and the sites are not in here: which sites get hooked is a choice
+ * the install made, and the only live part of the ladder is whether the flag
+ * is allowed to change, which is what sheatheAnim is for. */
+static void PollControls(void)
+{
+    char text[CVAR_VALUE_BYTES];
+
+    if (g_cvar_state == 0u) {
+        g_cvar_state = CvarHeadsOk() ? 1u : 2u;
+        if (g_cvar_state == 2u)
+            LogMsg(STAMP " controls: the client's CVar functions are not where"
+                         " this WoW.exe keeps them, so there are no in-game"
+                         " controls and the mode file is the whole setting");
+    }
+    if (g_cvar_state != 1u)
+        return;
+    if (!g_cvar_registered) {
+        if (!CvarTableReady() || !CvarLuaSettled())
+            return;
+        RegisterCVars();
+        WriteNote("the mod registered its controls, the in-game settings exist");
+    }
+
+    if (CvarText(CVAR_ANIM, text, sizeof text)) {
+        if (text[0] == '1' && strcmp(text, g_cvar_last_anim) != 0) {
+            g_cvar_last_anim[0] = '1';
+            g_anim_allowed = 1;
+            WriteNote("the sheatheAnim control turned the animation on");
+        } else if (text[0] == '0' && strcmp(text, g_cvar_last_anim) != 0) {
+            g_cvar_last_anim[0] = '0';
+            g_anim_allowed = 0;
+            WriteNote("the sheatheAnim control kept the stock at-once change");
+        }
+    }
+
+    if (CvarText(CVAR_UNITS, text, sizeof text)) {
+        if (strcmp(text, g_cvar_last_units) != 0) {
+            memcpy(g_cvar_last_units, text, sizeof g_cvar_last_units);
+            if (text[0] == 0) {
+                g_all_units = g_file_all_units;
+                g_creature_only = g_file_creature_only;
+                g_class_mask = g_file_class_mask;
+                g_unit_limit = g_file_unit_limit;
+                g_verbose = g_file_verbose;
+                WriteNote("the units control went back to the mode file's"
+                          " selection");
+            } else {
+                ParseGrammar(text, strlen(text), 0, 0,
+                             "the sheatheUnits control");
+                WriteNote("the units control set a new selection of units");
+            }
+        }
+    }
+
+    WriteStats();
+}
+
 /* -------------------------------------------------------- the detour *****/
 
 /* The client's own "is this the unit you control", reached through the page's
@@ -978,12 +1614,17 @@ static int LimitRoom(DWORD unit)
 /* The one answer both sites need: 0 means "animate", 1 means "the stock at-once
  * change". It takes nothing for the reason in the header above, and it may do
  * whatever register work it likes because the landing's pushad/popad window
- * restores every register the client had at the site. */
+ * restores every register the client had at the site. The in-game controls are
+ * read here, on this first visit: it is the client's own main thread, so a
+ * string the addon's SetCVar wrote cannot be raced, and it is the only place
+ * this mod has for touching the client outside the hook. */
 static void Decide(DWORD site_tag, const char *site_name,
                    volatile DWORD *flag)
 {
     DWORD unit;
     DWORD state;
+
+    PollControls();
 
     g_visits++;
     unit = g_arg_unit;
@@ -1501,6 +2142,7 @@ DWORD Load(void)
          * hook run that dies is proof about the hook, not about the client's
          * facts */
         LogInstallLine("no hook installed (rung n)");
+        WaitForControls(CVAR_POLL_START_MS);
         return 0;
     }
 
@@ -1539,6 +2181,31 @@ DWORD Load(void)
     if (g_verbose)
         LogTally();
     return 0;
+}
+
+/* The rung-n path is the one that has no visits to poll from: with nothing
+ * hooked, `Decide` never runs, so the CVars would never be registered and the
+ * addon would answer "the mod is not loaded" when it is. This bounded wait is
+ * only for that rung, which is a debug rung: a real run pays no startup cost
+ * here, and its controls come up at the first sheathe change, which is what
+ * the debug addon's probe reports. The name is not PollAtStartup because the
+ * windows.h this file already pulls in declares that as a Winsock API
+ * function, and C then reads the definition as a redeclaration. */
+static void WaitForControls(DWORD budget_ms)
+{
+    DWORD start;
+
+    start = (DWORD)GetTickCount();
+    while ((DWORD)GetTickCount() - start < budget_ms) {
+        PollControls();
+        if (g_cvar_registered || g_cvar_state == 2u)
+            return;
+    }
+    if (!g_cvar_registered)
+        LogMsg(STAMP " controls: the client's Lua was not up inside the time this"
+                     " rung waits, so the CVars were registered later, at the first"
+                     " time this mod ran, or not at all: the addon's controls"
+                     " depend on them");
 }
 
 /* ------------------------------------------------------------------ dll */

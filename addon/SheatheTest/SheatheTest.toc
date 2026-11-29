@@ -1,0 +1,7 @@
+## Interface: 11200
+## Title: sheathe test
+## Author: celguar
+## Notes: In-game controls and readout for sheathe.dll: /sheathe. Needs sheathe.dll loaded next to the client.
+
+SheatheTest.lua
+Bindings.xml
