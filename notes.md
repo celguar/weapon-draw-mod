@@ -381,3 +381,317 @@ loaded" from "the mod is loaded and its channel refused". Nothing here has been
 run in a client yet: the addon's Lua is written against the sibling's proven
 idioms, and the first run's `/sheathe probe` line and the log's
 `controls: %u CVars registered…` line are the test.
+
+## 10. The crash the CVar channel reported, and what fixed it
+
+After the resume slots were filled, four more installs ran on the `G:\Games\twmoa_1181`
+client, and the mode file's letters say what each one asked for:
+
+```
+20:44  mode file awc   both sites   handler: landings ran 1 time,  last change the c site
+20:47  mode file awc   both sites   handler: landings ran 11 times, last change the c site
+20:48  mode file aw    watcher only handler: landings ran 1 time,  last change the w site
+20:50  mode file ac    reconcile    handler: landings ran 4 times,  last change the c site
+```
+
+Every one ended in the same fatal exception, and the mod's own handler line is the
+whole answer:
+
+```
+handler: ACCESS_VIOLATION 0xc0000005 at 0x64b3fd, read of 0 -- the address
+the client dereferenced. the last sheathe change was the c site, unit
+0x3de08008, state 1, and the landings ran 1 times
+```
+
+- `0x64b3fd` is inside the client, not inside this `.dll`: the mod's image is one
+  contiguous `VirtualAlloc`'d page at `0x6810000` and its code sits in the module, so
+  an instruction address in the client's own range is the client's instruction.
+- `1` and `11` and `4` landings had run before the fault. The very first landing does
+  `PollControls` before it decides anything, so the fault is in the first thing this
+  `.dll` ever calls into the client for — and the crash reports' `Exception: 0023:0064B3FD`
+  line names the same instruction for the `aw` and `ac` runs, which is the proof
+  neither hook is what died: with only the watcher hooked, only the watcher's landing
+  ran, and the same instruction faulted.
+- the crash reports' module list and `esp`/`ebp` chain are not needed here: the
+  instruction is a name in the client, and one disassembly says why it faults.
+
+Disassembled out of the real client (`G:\Games\twmoa_1181\WoW.exe`, capstone over
+`.text`):
+
+```
+0x63dec0  cmp   dword ptr [0xc4edb8], -1     the CVar lookup
+0x63dec7  push  ebx / push esi / push edi
+0x63deca  mov   edi, ecx                      <- the name arrives in ecx
+0x63decc  je    0x63df49                      <- table not ready -> return 0
+0x63dece  push  edi / call 0x64b3f0            <- the hashing helper, one arg
+   ...
+0x63df45  mov   eax, ebx / pop ebx
+0x63df48  ret                                  <- c3: zero stack args
+0x63df4e  ret                                  <- the other exit, also c3
+
+0x63db90  push  ebp / mov ebp, esp / push ecx   the CVar register
+0x63db94  cmp   dword ptr [0xc4edb8], -1
+0x63db9b  push  ebx / push esi / push edi
+0x63db9e  mov   dword ptr [ebp-4], edx          <- the help string arrives in edx
+0x63dba1  mov   edi, ecx                        <- and the name is in ecx
+0x63dba3  je    0x63dc8a
+0x63dba9  push  edi / call 0x64b3f0
+   the body reads [ebp+8] [ebp+0xc] [ebp+0x10] [ebp+0x14] [ebp+0x18] [ebp+0x1c]
+0x63dc87  ret 0x18                              <- c2 18 00: six DWORDs, callee
+0x63ddd6  ret 0x18                                 cleans them
+
+0x64b3f0  push  ebp / mov ebp, esp / sub esp, 0x400 / push esi
+0x64b3fa  mov   esi, dword ptr [ebp+8]
+0x64b3fd  movzx eax, byte ptr [esi]             <- the fault: esi was 0
+```
+
+The helper's one argument is a string pointer and its first act is to read the
+character at it, which is why an `ecx` of 0 is a read of address 0 and not a
+wrong-but-harmless hash. The bytes at the fault are `56 8b 75 08 0f b6 06`
+(`push esi`, `mov esi,[ebp+8]`, `movzx eax,byte [esi]`) — capstone's own address
+for the last of those is `0x64b3fd`, the address the client's report names.
+
+What the two calls have to be, therefore: `Lookup` takes one pointer and no stack
+arguments at all — it sets up no frame and its `ret` is `c3`, so a stack argument
+would be left on the client's stack by the caller and never popped. `Register`
+takes the name in `ecx`, the help in `edx` and six DWORDs on the stack that its
+own `ret 0x18` pops. A cdecl C call answers neither half: the name goes on the
+stack, `ecx` keeps whatever the previous instruction left, and the callee pops
+nothing, so the client's stack would grow by 4 every lookup as well as faulting.
+`comfyatmosphere`, which works on this client, spells them as function-pointer
+typedefs in the convention C can name:
+
+```cpp
+using LookupFn   = void *(__fastcall *)(const char *name);
+using RegisterFn = void *(__fastcall *)(const char *name, const char *help, ...);
+```
+
+C has no `__thiscall`-style spelling for a free function in a typedef that MSVC
+accepts under `/TC` — `__thiscall` in a typedef is C2061/C2275 — but `__fastcall`
+is the same three-register convention the client has (`ecx`, `edx`, then the
+stack right to left), and it is what the calls below need: `name` reaches `ecx`,
+`help` reaches `edx`, the remaining six arguments for `Register` are pushed and
+`ret 0x18` pops them, and `Lookup` is called with nothing on the stack at all.
+`fc_only.c` (a two-typedef probe) and the disassembly of the shipped image's own
+`RegisterCVars` are the two halves of that proof; the image's calls read:
+
+```
+0x10003264  mov ecx, [name]        0x100032a1 mov ecx, [name]
+0x1000326b  call eax               0x100032a8 xor edx, edx
+                                   push 0 / push 0 / push 9 / push 0
+                                   push <default> / push 0
+0x100032b5  mov eax, 0x63db90
+0x100032ba  call eax               (no add esp after either call)
+```
+
+which is the client's own shape: name in `ecx`, help in `edx`, category `9` at
+`[ebp+0x14]`, default at `[ebp+0xc]`, callback 0, and nothing after the call
+because `Register` cleans its own six DWORDs. `Lookup` is now called with zero
+stack arguments, so it is `Lookup` and not `Lookup` plus 4 bytes of stack that the
+plain `ret` returns to.
+
+Why this also says why the crash was late rather than at load: the channel is only
+polled where a sheathe change happens, so the first call into the client's CVar
+machinery is the first landing visit, seconds into a session. The two sites being
+hooked and reported `hooked:` in the log, and the fault arriving only after a visit,
+is what separated this from §7's fault at load-adjacent time.
+
+Two things came out of the same evidence and are now in the mod:
+
+- `q` in the mode file makes `PollControls` return before touching anything, and
+  `Load` skips the rung-`n` wait: with it the `.dll` performs **zero** client CVar
+  calls, so a run reads as hooks only. The in-game grammar refuses the letter on
+  purpose: the channel is what carries that control, so turning it off from in game
+  would take its own switch with it.
+- `sheatheStats` now carries `controls=%d`, so the addon's readout names the same
+  thing, and `sheatheNote`/`LogMsg` say `the mode file asked for none` once instead
+  of leaving the reader to wonder why the panel is empty.
+
+## 11. The direction the animation was missing, and the three sites that fixed it
+
+### What the client showed
+
+The image that already had the `__fastcall` fix (§10) was watched in game for the
+first time. `aq` and `av` animated **and played the sheathe sound** for the
+players the client does not control, with no crash report from this module;
+`aw`, the watcher alone, animated nothing at all. The same install one letter
+apart, so the difference is which site was hooked and not what the flag was set
+to:
+
+```
+mode a  sites w    watcher only          the log's visit lines: none
+mode a  sites wc   watcher + fallback    visit lines at state 0, the fallback's
+```
+
+The fallback visits at `state 0`, and the watcher only ever visits on a draw: it
+fires on the server's sheathe byte at `[[unit+0x110]+0x278]`, and the client
+pushes that byte up. So the away direction had exactly one landing that could
+answer for a remote player, and units that put their weapons away still
+animated nothing — which says the away change was never reaching that landing,
+not that the landing was there and chose not to animate.
+
+### The disassembly that says why
+
+The reconcile function was disassembled again with capstone over three real
+clients (`dis_reconcile.py`, `show_branches.py` in the scratch folder). The
+setter is not called from one place, it is called from **eight**, and the mod had
+hooked one of them. `esi` is `this`, `ebx` is the AnimationData row
+`ebx = [[0xc0e070] + edi*4]` for the animation id `edi` the key bone armed:
+
+| site | state it passes | what reaches it |
+| --- | --- | --- |
+| `0x5fdfb9` | `push 0` | `test byte ptr [ebx+8], 4` |
+| `0x5fdfd9` | `push 0` | `[esi+0xdc] != 0`: mounted or pet |
+| `0x5fe005` | `push 2` | `[esi+0xd40] == 2` and **not** the active player: ranged draw |
+| `0x5fe073` | `push 0` | after `call 0x5fe180`, `test byte ptr [ebx+8], 0x10` |
+| `0x5fe0f9` | `push 1` | after `lea ecx,[esi+0xc48] / call 0x47bf60 / or eax,edx`, `call 0x5fcc10` |
+| `0x5fe118` | `push 0` | `test al,0x10` over `mov eax,[ebx+8]`, the other animation states |
+| `0x5fe13b` | `push 1` | `test al,0x20` then `call 0x60ecb0` |
+| `0x5fe167` | the server's byte | the separate function at `0x5fe147` |
+
+Five of the eight bake the state as an **immediate**, so a change that arrives
+there can never come near `0x5fe167`, and the three that bake `push 0` are the
+away direction — the state is the animation row's weapon flag, so those are the
+sites a remote unit's own animation drives. That is the whole answer to the
+asymmetry: the hook was not wrong, it was the only site that reads a value the
+client had already picked, and the away changes did not go through it.
+
+One function boundary in the earlier notes was wrong and is corrected here:
+`0x5fdf80` ends with a `ret` at `0x5fe146`, so `0x5fe167` is not inside it at all.
+It belongs to a separate function starting at `0x5fe147`:
+`mov ecx,esi / call 0x5fa6d0 / test al,al / jne 0x5fe173` is the local-player
+skip, and `mov ecx,[esi+0x110] / movzx eax,byte ptr [ecx+0x278] / cmp
+[esi+0xd40],eax / je 0x5fe173` is the "the server's byte already matches our
+state" skip, before the three pushes and the `call 0x611cf0`. The fallback path
+therefore never applies to the local player, which is why the local player was
+never the one the mod had to answer for. `ADDR_RECONCILE + 0x1ee` was address
+arithmetic only, and the stow defines are spelled the same way for the same
+reason.
+
+### The three that were hooked, and the window they need
+
+`0x5fdfb9`, `0x5fe073` and `0x5fe118`: the flag-`0x4` stow and the two flag-`0x10`
+ones, which is what `benilla-re`'s `sheathing.md` names as "flag 0x4 forces (0,
+1, 1)", "any other animation with flag 0x10 stows" and, in the other states,
+"flag 0x10 stows". `0x5fdfd9`, the mounted and pet site, was left alone on
+purpose: its `push 0` reaches a unit that is not the unit on screen, and
+animating that is a question for a run rather than a free second hook.
+
+Their pushes are **six bytes, not five** — `push 1 / push 1 / push 0`, where the
+two register-form sites push a register for the state — so the `E9` cannot stand
+on the second push and keep the third. It stands on the site's **first push**,
+`call - 8`, and covers `6a 01 6a 01 6a`. The byte the third push's immediate
+leaves behind, `0x5fdfb6`, `0x5fe070` and `0x5fe115`, is never an instruction
+start: the walk from `0x5fdf80` over `0x230` bytes goes
+`0x5fdfaf 0x5fdfb1 0x5fdfb3 0x5fdfb5 0x5fdfb7 0x5fdfb9`, and the same around the
+other two (`… 0x5fe065 0x5fe06b 0x5fe06d 0x5fe06f 0x5fe071 0x5fe073` and
+`… 0x5fe10e 0x5fe110 0x5fe112 0x5fe114 0x5fe116 0x5fe118`), so the hole sits
+between `push 0` and `mov ecx,esi` and no instruction start reaches it. The pin
+is 8 bytes (`6A 01 6A 01 6A 00 8B CE`) rather than 7, the resume is `call - 2`
+— the site's own `mov ecx,esi` — and the landing re-pushes both `push 1`
+immediates and the state, so the arguments the setter gets are the site's own.
+
+The three of them share **one** landing table, `k_landing_stow`, 43 bytes, laid
+down three times in the page at `128 + 64*k`. Detour, flag and resume are all
+slots, so the copies differ only in bytes the install fills, and one table with
+one `STUB_S_*` slot map is what keeps a log line's address and a refusal's name
+from disagreeing about which stow a line is about. Site identity in a run is the
+**address** (`g_seen_site_at`, printed as `%#x`) rather than a letter, because
+five sites no longer fit in `w`/`c`; `CheckSite` and `PatchHook` walk
+`lead = site - hook_at`, 7 for the register form and 8 for the stow form, instead
+of a hardcoded 7, and `PatchHook` finds its landing through `LandingFor(site)`
+rather than a `char which`. `BuildStub` also refuses a stow landing whose
+re-pushed immediates are not the ones the site's own pin carries, because a
+landing that pushes something else would hand the setter an argument the stock
+code never passed.
+
+What was rejected instead: hooking the setter's own entry at `0x611cf0` and
+rewriting the `instant` DWORD on the stack. It would have covered every site,
+but at the entry the setter's own refusal gates have not answered yet, so the
+detour would have to reproduce the "state is already current" test and the
+class/relic rules to know whether rewriting the argument is even legal, and one
+shared hook gives up the per-site flags that are how a fault is narrowed to one
+site. The per-site form has both for free: the site's registers are already the
+unit and the state, and the gates are the setter's own.
+
+### The condition that came out of the same run
+
+`/sheathe units p` animates every kind either site reaches, and the user saw
+npcs play a **sheathe animation over their death animation**. `p` is a kind
+filter, not a live-unit filter: a corpse whose weapons were still being put
+away gets the animation. The client's own health word is read the way its
+manual toggle does — at `0x5eb502` the toggle refuses with
+`mov eax,[esi+0x110] / mov ecx,[eax+0x40] / test ecx,ecx / jle` — and `sounds.md`
+line 123 agrees, health is the signed DWORD at the fields object's `+0x40`. So
+`h` skips a unit at or below 0 health, and `AliveOk` returns "animate" when the
+word cannot be read: the gate would rather animate than silently swallow a
+change, which is the same reason the class gate refuses an unreadable class
+only there, where refusing is the default.
+
+### The letters that carry all of this
+
+`d` only the drawing changes (state 1 and 2), `z` only the stowing ones (state
+0), `h` skip a unit at or below 0 health, and `t` the three forced stow sites.
+The first three are **filters**: they cannot make an unhooked site animate, and
+only `t` can make the away direction reachable at all. The order the error
+string prints is the order the grammar reads: rung, then `w`, `c`, `t`, then
+`p`, `k`, `v`, `q`, `d`, `z`, `h`, then `#ids` and `x<n>`.
+
+The addon's window is the same letters: its two questions, "which direction" and
+"skip dead units", are exactly `d`/`z` and `h`, so the window only turns buttons
+into a grammar string. One record, `sel = { kind, dir, alive, classes, cap,
+verbose }`, is filled by `GrammarParse` and re-sent by `GrammarBuild` in the
+DLL's own read order, which is why the readout and the control cannot drift.
+`WHEN_DIR` rows `both`/`draw`/`stow` and `WHEN_COND` rows `alive`/`health` are
+the button rows, the frames are `SheatheTestWhen<Dir|Cond><row>`, and the window
+grew to `SetHeight(272)` with the first row at `y = -62` and a 26-pixel button
+step. `/sheathe when [both|draw|stow]`, `/sheathe dead on|off` and `/sheathe
+when` alone (which toggles the window) are the slash forms, and `Bindings.xml`
+carries `SHEATHETEST_WHEN*` and `DEAD`/`ALIVE` for them.
+
+One bug found in the addon and fixed there: `GrammarParse` had a duplicated
+empty `elseif c == "d" or c == "z" then` branch after the real one, and Lua
+takes the first match, so `d` and `z` were being swallowed before they set
+anything — the window's direction buttons did nothing. A dead `local j;` came
+out of the same lines. `SheatheTest.toc` now lists only `SheatheTest.lua`, the
+`Bindings.xml` line removed to match the sibling's proven toc, and the toc's
+absence of a `Bindings` entry is what `comfyatmosphere` ships and still loads.
+
+### Verification trail, current image
+
+- `probe_hooksite.py` over three real `Build 5875 (Sep 19 2006 20:32:39)` clients
+  exits 0 and ends `clients 3  distinct pinned windows 14 of 14`: the two
+  register-form windows plus the three stow windows, each pinned to its own
+  `6a 01 6a 01 6a 00 8b ce`, each `E8` resolving to `0x611cf0`, and the
+  invariants `hook + len(pin) == call` and `resume == call - 2` hold per site.
+- `verify_dll.py` had to be grown for this image and now exits 0 on both build
+  outputs: `k_landing_stow` in `TABLES` (43 bytes, tail `ret`, zero argument
+  bytes pushed for the detour call), `k_stow_call` in `PIN_TABLES`, the detour
+  list grown to all five, and a **whole-symbol** match against the link map —
+  `DetourStowFlag10` is a prefix of `DetourStowFlag10Other`, so the substring
+  match that used to be there read the wrong function's body.
+- `build\Release\sheathe.dll` 154112 bytes and `out\sheathe.dll` 153088 bytes,
+  both `machine 0x14c`, `export Load` ordinal 1 at RVA `0x2120` / `0x2110`,
+  `kernel32.dll` the only import, three landings of 38/38/43 bytes with `esp`
+  walking to -16 after the last `ret`, and the `k_stub_active` tail `jmp`.
+
+### What was put into the client for the run that decides this
+
+The client folder still carried the **previous** image, 148480 bytes at `2b0516d1559db3ed`,
+so the first thing a run needs is the new bytes: `out\sheathe.dll` (153088 bytes,
+`d8e9b25ce0db1bed`) was copied over `G:\Games\twmoa_1181\sheathe.dll`, with the
+image that was there kept as `sheathe-prev-image.dll` in the scratch folder so a
+run can be compared against the image that already animated rather than against a
+guess. The addon's copy in `Interface\AddOns\SheatheTest` was the 18149-byte
+revision from before the window existed; the trio in `addon\SheatheTest\`
+(196 / 29663 / 1055 bytes) replaced it, which is what makes `/sheathe when` answer
+at all. And the mode file: the folder's only `.mode` for this mod was named
+`sheathe-modsss.mode`, which `Load` never looks for, so `sheathe-mod.mode` was
+written with `actv` — all five sites and the log's per-change lines — beside it.
+The misnamed file was left in place rather than deleted, because a file the mod
+never reads is a file whose letters never applied, and that is the fact worth
+keeping rather than hiding.
+
+Nothing about the stow sites has been watched in game yet, so `at`, `atz` and
+`ad` are the runs that decide whether the away direction animates and sounds,
+and `h` is the run that decides whether the dead-npc over-trigger goes away.

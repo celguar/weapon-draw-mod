@@ -46,6 +46,15 @@ SITES = [
     ("watcher: the pinned pushes, the mov ecx and the call", 0x604CA0, 0x11),
     ("animation reconcile, prologue", 0x5FDF80, 0x30),
     ("reconcile: the pinned pushes, the mov ecx and the call", 0x5FE167, 0x11),
+    # the three state-0 (sheathe) setter calls inside the reconcile: same pinned
+    # shape as the fallback, but the state is a baked push 0 rather than a
+    # register, so their letters are what says whether the sheathe direction
+    # animates at all
+    ("reconcile: flag-0x4 stow, the pinned pushes and the call", 0x5FDFB1, 0x11),
+    ("reconcile: flag-0x10 stow outside the ranged state, pushes and call",
+     0x5FE06B, 0x11),
+    ("reconcile: flag-0x10 stow in the other states, pushes and call", 0x5FE110,
+     0x11),
     ("the sheathe setter 0x611cf0, its refusal gates", 0x611CF0, 0x60),
     ("ApplySheatheChange (the instant half)", 0x611770, 0x30),
     ("AnimateSheatheChange (the animated half)", 0x611B60, 0x40),
@@ -55,10 +64,11 @@ SITES = [
     ("IsActivePlayerUnit (the thiscall the page's stub jumps to)", 0x5FA6D0, 0x20),
 ]
 
-# What mod.c verifies at runtime before it writes the E9. The first two windows
-# are the whole pinned 7 bytes at each hook: push send / push instant / push
-# state / mov ecx,<this>. The hook's 5 bytes are the three pushes, and the
-# landing's resume is the mov ecx two bytes later, which the hook never touches.
+# What mod.c verifies at runtime before it writes the E9. Each window is the
+# site's whole push sequence plus its `mov ecx,<this>`: 7 bytes where the state
+# is a register push and 8 where it is a third push imm8. The hook's 5 bytes are
+# inside that window, from its first byte, and the landing's resume is the mov
+# ecx two bytes before the call, which the hook never touches.
 EXPECT = {
     0x604CA0: bytes.fromhex("6a 00 6a 01 51 8b c8".replace(" ", "")),
     0x5FE167: bytes.fromhex("6a 01 6a 01 50 8b ce".replace(" ", "")),
@@ -69,15 +79,38 @@ EXPECT = {
     # the call opcode itself, at both sites: the pinned window ends in a call
     0x604CA7: bytes.fromhex("e8"),
     0x5FE16E: bytes.fromhex("e8"),
+    # the three stow sites: their three pushes are three push imm8, 6 bytes, so
+    # the 8-byte pinned window starts one byte EARLIER than the hook would at
+    # site-7 -- which is not an instruction boundary, and an E9 there would never
+    # be fetched, because the push before it is only 2 bytes wide. The hook sits
+    # on the site's first push instead: its 5 bytes cover that push, the next one
+    # and the opcode of the third, whose immediate byte survives as a byte no
+    # instruction start ever reaches. The landing re-executes all three pushes.
+    0x5FDFB1: bytes.fromhex("6a 01 6a 01 6a 00 8b ce".replace(" ", "")),
+    0x5FE06B: bytes.fromhex("6a 01 6a 01 6a 00 8b ce".replace(" ", "")),
+    0x5FE110: bytes.fromhex("6a 01 6a 01 6a 00 8b ce".replace(" ", "")),
+    0x5FDFB9: bytes.fromhex("e8"),
+    0x5FE073: bytes.fromhex("e8"),
+    0x5FE118: bytes.fromhex("e8"),
 }
 
-# The two functions this mod hooks, and where each hook and resume sits inside
-# them. These are the addresses the E9 gets written at and the addresses it
-# returns to, so all four have to be instruction starts.
+# The functions this mod hooks, and where each hook and resume sits inside
+# them: the addresses the E9 gets written at and the address it returns to. A
+# hook is only legal on an instruction start, because control reaches the site
+# one whole instruction at a time and an E9 written in the middle of one is
+# never fetched. Where the site's pushes are a register form they fill exactly
+# 5 bytes and the hook is the whole sequence; where they are three push imm8
+# they fill 6, so the hook starts on the site's FIRST push and covers the third
+# push's opcode, leaving that push's immediate byte as a byte no instruction
+# start ever reaches. Either way the resume is the site's `mov ecx,<this>`, two
+# bytes before its call.
 HOOKS = [
     # (function, window to sweep, (hook, resume, call) for that function)
     (0x604C70, 0x60, (0x604CA0, 0x604CA5, 0x604CA7)),
     (0x5FDF80, 0x230, (0x5FE167, 0x5FE16C, 0x5FE16E)),
+    (0x5FDF80, 0x230, (0x5FDFB1, 0x5FDFB7, 0x5FDFB9)),
+    (0x5FDF80, 0x230, (0x5FE06B, 0x5FE071, 0x5FE073)),
+    (0x5FDF80, 0x230, (0x5FE110, 0x5FE116, 0x5FE118)),
 ]
 
 # The setter both sites call: mod.c resolves every site's E8 and refuses a site
@@ -198,6 +231,29 @@ def main(argv):
                     bad += 1
                     print("   %s of %#x is NOT an instruction start here: an E9 or a"
                           " resume there would run the middle of an instruction" % (why, va))
+            # the pin and the hook are one fact, not two: the pinned window ends
+            # at the call, its last two bytes are the mov the landing resumes at,
+            # and nothing between the hook's fifth byte and that mov is an
+            # instruction start -- on those sites it is the third push's
+            # immediate, a byte the hook leaves behind and no instruction
+            # boundary ever reaches, which is why the landing pushes the three
+            # arguments again itself.
+            pin = EXPECT.get(hook_at)
+            if pin is not None:
+                if hook_at + len(pin) != call_at:
+                    bad += 1
+                    print("   the %d-byte pin at %#x does not end at the call at %#x"
+                          % (len(pin), hook_at, call_at))
+                if resume_at != call_at - 2:
+                    bad += 1
+                    print("   the resume at %#x is not two bytes before the call at %#x"
+                          % (resume_at, call_at))
+                for probe in range(hook_at + 5, resume_at):
+                    if probe in starts:
+                        bad += 1
+                        print("   %#x is an instruction start inside the hook's own"
+                              " window: the landing would reach bytes the hook"
+                              " already replaced" % probe)
             # the call the resume runs: mod.c resolves the rel32 and compares it
             # against the setter, and refuses the site when they disagree.
             raw, _ = read_at(pe, exe_bytes, call_at, 5)

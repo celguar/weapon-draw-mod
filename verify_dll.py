@@ -105,6 +105,12 @@ TABLES = [
       "DETOUR": (0xB8, "mov eax,imm32"),
       "FLAG": (0x35, "modrm of push dword [disp32]"),
       "RESUME": (0x68, "push imm32")}, "ret", 0),
+    ("k_landing_stow", "STUB_S_", 43,
+     {"UNIT": (0x35, "modrm of mov [disp32],esi"),
+      "STATE": (0x05, "modrm of mov [disp32],imm32"),
+      "DETOUR": (0xB8, "mov eax,imm32"),
+      "FLAG": (0x35, "modrm of push dword [disp32]"),
+      "RESUME": (0x68, "push imm32")}, "ret", 0),
     ("k_stub_active", "STUB_ACTIVE_", 10,
      {"UNIT": (0x0D, "modrm of mov ecx,[disp32]"),
       "JUMP": (0xE9, "jmp rel32")}, "jmp", 0),
@@ -113,7 +119,8 @@ TABLES = [
 # the pin tables: what install compares the client's bytes against, so a build
 # that lost one of them lost the refusal rule that goes with it
 PIN_TABLES = ("k_watcher_prologue", "k_watcher_call",
-              "k_reconcile_prologue", "k_reconcile_call")
+              "k_reconcile_prologue", "k_reconcile_call",
+              "k_stow_call")
 
 # fallback tables, used only if mod.c cannot be read; kept in sync by hand and
 # the reason they are the same is the long comment above.
@@ -126,6 +133,10 @@ FALLBACK = {
                             "6a01ff3500000000506800000000c3",
                             {"UNIT": 4, "STATE": 10, "DETOUR": 15, "FLAG": 27,
                              "RESUME": 33}),
+    "k_landing_stow": ("609c893500000000c7050000000000000000b800000000ffd09d61"
+                       "6a01ff35000000006a006800000000c3",
+                       {"UNIT": 4, "STATE": 10, "DETOUR": 19, "FLAG": 31,
+                        "RESUME": 38}),
     "k_stub_active": ("8b0d00000000e900000000",
                       {"UNIT": 2, "JUMP": 7}),
 }
@@ -146,6 +157,10 @@ def parse_tables(source_text):
             want = int(hit.group(1))
         if pre == "STUB_ACTIVE_":
             hit = re.search(r"#define\s+STUB_ACTIVE_BYTES\s+(\d+)u?\b", source_text)
+            if hit:
+                want = int(hit.group(1))
+        if pre == "STUB_S_":
+            hit = re.search(r"#define\s+STUB_STOW_BYTES\s+(\d+)u?\b", source_text)
             if hit:
                 want = int(hit.group(1))
         slots = {}
@@ -185,12 +200,19 @@ def detour_epilogue(map_path, md, pe, blob, base, name):
             break
         except Exception:
             continue
+    name_match = re.compile(r"(?<![\w])_?" + re.escape(name) + r"(?![\w])")
     for line in txt.splitlines():
         hit = re.search(r"([0-9a-fA-F]{8})\s+\w\s+\S*mod\.obj", line)
-        if hit and name in line:
+        # the map's symbol column is `_Name`, and one name is a prefix of another
+        # (DetourStowFlag10 of DetourStowFlag10Other), so the match is a whole
+        # symbol with an optional leading underscore rather than a substring: a
+        # substring here would read the wrong function's body
+        if hit and name_match.search(line):
             va = int(hit.group(1), 16)
     if va is None:
-        return None
+        # no symbol: a copy in the game folder carries no map at all, and the
+        # caller says so rather than reading a body from nowhere
+        return None, 0
 
     def rd(v, n):
         for sec in pe.sections:
@@ -342,7 +364,8 @@ def main(argv):
 
         # ---- the detours' epilogues: nothing to clean ----------------------
         map_path = os.path.join(os.path.dirname(path), "sheathe.map")
-        for fn in ("DetourWatcher", "DetourReconcile"):
+        for fn in ("DetourWatcher", "DetourReconcile", "DetourStowFlag4",
+                   "DetourStowFlag10", "DetourStowFlag10Other"):
             cleaned, reads = detour_epilogue(map_path, md, pe, blob, base, fn)
             if cleaned is None:
                 print("   %s not in a sibling map (a copy in the game folder has"

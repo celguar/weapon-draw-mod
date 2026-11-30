@@ -17,4 +17,22 @@
 	<Binding name="SHEATHETEST_RESET">
 		SheatheTest_Command("reset");
 	</Binding>
+	<Binding name="SHEATHETEST_WHEN">
+		SheatheTest_Command("when");
+	</Binding>
+	<Binding name="SHEATHETEST_WHENBOTH">
+		SheatheTest_Command("when both");
+	</Binding>
+	<Binding name="SHEATHETEST_WHENDRAW">
+		SheatheTest_Command("when draw");
+	</Binding>
+	<Binding name="SHEATHETEST_WHENSTOW">
+		SheatheTest_Command("when stow");
+	</Binding>
+	<Binding name="SHEATHETEST_DEAD">
+		SheatheTest_Command("dead on");
+	</Binding>
+	<Binding name="SHEATHETEST_ALIVE">
+		SheatheTest_Command("dead off");
+	</Binding>
 </Bindings>
