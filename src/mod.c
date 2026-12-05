@@ -144,28 +144,35 @@
  *              (the store, the landing and the run-back alone, no behavior change)
  *     a        install the hooks and animate: the rung this mod is about
  *     f        same as a; the shipping default when the mode file is absent
- *   After the rung, w, c and t say WHICH site installs -- w is the watcher of
+ *   After the rung, w, c, t and o say WHICH site installs -- w is the watcher of
  *   the server's sheathe byte, c is the animation reconcile's fallback (the
  *   site that takes the server byte for a unit the client has no player for),
- *   t is all three of the reconcile's forced stows, where the state comes from
- *   the requested animation's weapon flag and not from the server byte; with
- *   none of the three letters, all of them.
+ *   t is the animation reconcile's five forced-state sites, where the state
+ *   comes from the requested animation's weapon flag and not from the server
+ *   byte, and o is the five the client's play makes -- a melee attack start, an
+ *   attacker-state message, a spell that needs a ranged weapon cast by the unit
+ *   itself, another caster's spell start and a ranged cast's visual kit. With
+ *   none of the four letters, all of them.
  *
  *   Why the direction and the site are two questions about one thing: the
  *   sheathe state has ONE setter and the client reaches it from more than one
  *   call site, and which site a change arrives at is the client's choice. So
  *   a direction is only a filter over the sites that were hooked. A stow --
- *   the weapons going back, the state 0 -- is what the forced stow sites
- *   carry: flag 0x4 forces the away state, flag 0x10 does too outside the
- *   ranged state, and a mounted unit always does, and the row is chosen from
- *   the animation id a unit's key bone armed, so it is an npc's or a remote
- *   player's own animation that drives them. With only w and c hooked, that
- *   is why the unsheathe direction animates and the sheathe direction does
- *   not: the direction was never the reason, the site was, and `t` is the
- *   letter that opens it. Which site gets hooked is a decision of the
- *   install, so `t` is a letter of the mode file only: the in-game control
- *   can allow or refuse a direction at the sites that are hooked, and cannot
- *   hook one that was not.
+ *   the weapons going back, the state 0 -- is what three of the t sites carry:
+ *   flag 0x4 forces the away state, flag 0x10 does too outside the ranged
+ *   state, and the row is chosen from the animation id a unit's key bone
+ *   armed, so it is an npc's or a remote player's own animation that drives
+ *   them. The other two t sites and the o sites carry the unsheathe direction:
+ *   the reconcile forces melee for an attack target with a swing animation and
+ *   for flag 0x20, and the client's play asks for it at an attack start, at the
+ *   attacker-state message and at three places a ranged spell is cast. With
+ *   only w and c hooked, that is why the sheathe direction animated and a
+ *   remote unit that was told to attack still drew at once: the direction was
+ *   never the reason, the site was, and `t` and `o` are the letters that open
+ *   them. Which site gets hooked is a decision of the install, so all four
+ *   site letters are of the mode file only: the in-game control can allow or
+ *   refuse a direction at the sites that are hooked, and cannot hook one that
+ *   was not.
  *
  *   Then, in any order, the units the flag is allowed to change:
  *     (nothing)  player units the client does not control: the shipping set
@@ -227,13 +234,14 @@
  *   So `a` animates every site for player units, `aw` only the watcher, `akv`
  *   only the creatures with per-change lines, `ac#1,8,11x40` the reconcile's
  *   fallback for warriors, mages and druids, forty units at most, `atv` only
- *   the forced stows with a line per change, `ad` only the direction that
- *   takes the weapons out of a sheath and `azh` only the direction that puts
- *   them back, on units that are still alive. A site letter and a direction
- *   that do not meet -- `acz`, the sheathe direction with the stows left
- *   unhooked -- is not a contradiction, it is a run that animates nothing,
- *   and the tally's direction refusals are what says the filter is what
- *   stopped it rather than the site.
+ *   the reconcile's forced-state sites with a line per change, `ao` only the
+ *   ones the client's play makes, `ad` only the direction that takes the
+ *   weapons out of a sheath and `azh` only the direction that puts them back,
+ *   on units that are still alive. A site letter and a direction that do not
+ *   meet -- `aoz`, the sheathe direction with only the play's draw sites hooked
+ *   -- is not a contradiction, it is a run that animates nothing, and the
+ *   tally's direction refusals are what says the filter is what stopped it
+ *   rather than the site.
  *
  *   A letter that is not one of these is an error, so the whole file is read
  *   before anything is chosen, and the log names the letter that was not one.
@@ -296,48 +304,172 @@ static const unsigned char k_reconcile_call[] = {
     0x8B, 0xCE              /* mov ecx, esi (this) */
 };
 
-/* The reconcile's forced stows. Three of its setter calls bake the state as a
- * third `push 0` rather than pushing a register, so a change that arrives at
- * one of them never comes near the fallback at 0x5fe16e, and the direction the
- * mod is asked about -- away, state 0 -- is what they carry. benilla-re's
- * sheathing.md names the three and what forces them: "flag 0x4 forces (0, 1,
- * 1) (`0x5fdfb9`)", "any other animation with flag 0x10 stows (`0x5fe073`)"
- * and, in the other states, "flag 0x10 stows (`0x5fe118`)". The state is the
- * animation row's weapon flag, and the row comes from the animation id the key
- * bone armed, so these are the sites an npc's own animation drives. */
+/* Every setter call that bakes the state as a third `push imm8` rather than
+ * pushing a register, in the two places the client makes them. The animation
+ * reconcile forces the state from the weapon flags of the AnimationData row of
+ * the animation the key bone armed -- benilla-re's sheathing.md says "flag 0x4
+ * forces (0, 1, 1) (`0x5fdfb9`)", "any other animation with flag 0x10 stows
+ * (`0x5fe073`)", "flag 0x10 stows (`0x5fe118`)", "an attack target with a swing
+ * animation (`0x5fe0f9`)" and "flag 0x20 or an attack target (`0x5fe13b`) draw
+ * melee" -- and the client's play makes the rest: a melee attack start
+ * (`0x5ecd80`) and the attacker-state message (`0x62583a`) pass (1, 1, 1), a
+ * ranged spell passes (2, 1, 1) at the local cast (`0x6e5930`), at the spell
+ * start of another caster (`0x6e78f3`) and at the cast visual kit (`0x60f34c`).
+ *
+ * The state is what splits the two directions of the change, so the sheathe
+ * direction and the unsheathe direction are the two halves of ONE table rather
+ * than two machineries: 0 away is the weapons going back into the sheath, 1 melee
+ * and 2 ranged is them coming out into hand. Only the three state-0 calls were
+ * hooked at first, which is why the sheathe direction animated for other players
+ * while a remote unit that was told to attack still drew at once -- the draws
+ * were made at calls that had no hook at all, and a direction letter cannot make
+ * an unhooked site animate.
+ *
+ * The sites of this shape that are left OUT, and why: 0x5fdfd9 is the mount model,
+ * whose forced stow runs every time a mount is up; 0x5fe005 is the ranged state
+ * asking for state 2 again, which the setter refuses as the current state; 0x5ef630
+ * (an emote) pushes the state as a register, so it carries the 7-byte window of the
+ * two register-form sites rather than this 8-byte one; 0x60d367 (channelling at a
+ * game object of type 17) has its `mov ecx,esi` before a conditional jump instead of
+ * one byte before its call, so a hook there would resume at the call itself and not
+ * at a mov; and 0x6127fb is the stand-state stow, which answers sitting down rather
+ * than a weapon a player would want out. */
 #define ADDR_RECONCILE_STOW_FLAG4  (ADDR_RECONCILE + 0x39u)   /* 0x5fdfb9 */
 #define ADDR_RECONCILE_STOW_10     (ADDR_RECONCILE + 0xf3u)   /* 0x5fe073 */
 #define ADDR_RECONCILE_STOW_10_R   (ADDR_RECONCILE + 0x198u)  /* 0x5fe118 */
+#define ADDR_RECONCILE_DRAW_TARGET (ADDR_RECONCILE + 0x179u) /* 0x5fe0f9 */
+#define ADDR_RECONCILE_DRAW_FLAG20 (ADDR_RECONCILE + 0x1bbu) /* 0x5fe13b */
+#define ADDR_PLAY_MELEE_ATTACK     0x5ecd80u
+#define ADDR_PLAY_ATTACKER_STATE   0x62583au
+#define ADDR_PLAY_SPELL_LOCAL      0x6e5930u
+#define ADDR_PLAY_SPELL_OTHER      0x6e78f3u
+#define ADDR_PLAY_CAST_KIT         0x60f34cu
+
+/* The pins, one per shape rather than one per site: these sites differ only in
+ * the immediate of the third push, and two of them move edi into ecx instead of
+ * esi -- the two spell sites reached from another caster's message keep their
+ * caster in edi, while the one the caster itself reaches keeps it in esi, which
+ * is the whole difference between the last two shapes. The window is eight
+ * bytes, from the site's first push to the `mov ecx,<this>` two bytes before the
+ * call. */
 static const unsigned char k_stow_call[] = {
     0x6A, 0x01,             /* push 1     (send)    */
     0x6A, 0x01,             /* push 1     (instant) */
-    0x6A, 0x00,             /* push 0     (state: the stow direction) */
+    0x6A, 0x00,             /* push 0     (state: away, the sheathe direction) */
     0x8B, 0xCE              /* mov ecx, esi (this)  */
 };
-/* The three of them, in the order the function reaches them, and the name the
- * log prints for each: the pins, the install and the log all walk this order,
- * which is what keeps a log line's address and a refusal's name from disagreeing
- * about which stow a line is about. */
-#define STOW_SITES 3u
-static const DWORD g_stow_call[STOW_SITES] = {
+static const unsigned char k_draw_melee_call[] = {
+    0x6A, 0x01,             /* push 1     (send)    */
+    0x6A, 0x01,             /* push 1     (instant) */
+    0x6A, 0x01,             /* push 1     (state: melee, the unsheathe direction) */
+    0x8B, 0xCE              /* mov ecx, esi (this)  */
+};
+static const unsigned char k_draw_ranged_call[] = {
+    0x6A, 0x01,             /* push 1     (send)    */
+    0x6A, 0x01,             /* push 1     (instant) */
+    0x6A, 0x02,             /* push 2     (state: ranged) */
+    0x8B, 0xCE              /* mov ecx, esi (this)  */
+};
+static const unsigned char k_draw_ranged_edi_call[] = {
+    0x6A, 0x01,             /* push 1     (send)    */
+    0x6A, 0x01,             /* push 1     (instant) */
+    0x6A, 0x02,             /* push 2     (state: ranged) */
+    0x8B, 0xCF              /* mov ecx, edi (this)  */
+};
+
+#define FORCED_SITES 10u
+/* Which group a site belongs to, as the mode file's site letters: 't' is the
+ * reconcile's own forced sites, which the requested animation's weapon flags
+ * drive, and 'o' is the setter calls the client's play makes -- an attack, an
+ * attacker-state message, a spell cast. Two letters rather than one per site
+ * because what a player can ask for is which of the two machineries gets the
+ * animation, and the direction letters already answer which way the weapons go. */
+static const char g_forced_group[FORCED_SITES] = {
+    't', 't', 't', 't', 't', 'o', 'o', 'o', 'o', 'o'
+};
+static const DWORD g_forced_call[FORCED_SITES] = {
     ADDR_RECONCILE_STOW_FLAG4,
     ADDR_RECONCILE_STOW_10,
-    ADDR_RECONCILE_STOW_10_R
+    ADDR_RECONCILE_STOW_10_R,
+    ADDR_RECONCILE_DRAW_TARGET,
+    ADDR_RECONCILE_DRAW_FLAG20,
+    ADDR_PLAY_MELEE_ATTACK,
+    ADDR_PLAY_ATTACKER_STATE,
+    ADDR_PLAY_SPELL_LOCAL,
+    ADDR_PLAY_SPELL_OTHER,
+    ADDR_PLAY_CAST_KIT
 };
-static const char *const g_stow_name[STOW_SITES] = {
+/* The state each site bakes, read off its own third push rather than assumed, and
+ * checked against the pin it is paired with in BuildStub: the direction gate reads
+ * exactly this, so a wrong byte here is a gate that filters the wrong way. */
+static const unsigned char g_forced_state[FORCED_SITES] = {
+    0u, 0u, 0u, 1u, 1u, 1u, 1u, 2u, 2u, 2u
+};
+/* Which of the four pinned windows a site carries, in the order of the arrays
+ * above: 0 the stow pushes, 1 the melee draw, 2 the ranged draw, 3 the ranged
+ * draw whose `this` is edi. */
+static const unsigned char g_forced_pin[FORCED_SITES] = {
+    0u, 0u, 0u, 1u, 1u, 1u, 1u, 2u, 3u, 3u
+};
+/* The register the site moves into ecx two bytes before its call, as the modrm of
+ * the landing's `mov dword [g_arg_unit], <reg>`: the store's reg field is esi 6 in
+ * 0x35 and edi 7 in 0x3d, and the two spell sites whose caster is held in edi are
+ * the ones that move it. A landing that stored the wrong register would hand the
+ * gates one unit and the resumed call another. */
+static const unsigned char g_forced_this[FORCED_SITES] = {
+    0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x3Du, 0x3Du
+};
+/* The name the log prints for each site: what forces it, in the words the document
+ * uses, so a per-change line can be matched to the animation or the play that made
+ * the change. */
+static const char *const g_forced_name[FORCED_SITES] = {
     "the reconcile's stow forced by the animation's flag 0x4",
     "the reconcile's stow forced by flag 0x10 outside the ranged state",
-    "the reconcile's stow forced by flag 0x10 in the other states"
+    "the reconcile's stow forced by flag 0x10 in the other states",
+    "the reconcile's melee draw forced by an attack target with a swing animation",
+    "the reconcile's melee draw forced by flag 0x20 or an attack target",
+    "a melee attack start",
+    "the attacker-state message of a unit that is not in melee state yet",
+    "a spell that needs a ranged weapon, cast by the unit itself",
+    "the spell start of another caster",
+    "a ranged cast visual kit at stage 0 or 4"
 };
-/* The same three, short enough to sit inside a refusal's sentence, which is
- * why they are here next to the long names rather than instead of them: the
- * long names go in the log's per-landing lines, where the whole point is to
- * say what forces the site, and a refusal only has to name one site. */
-static const char *const g_stow_short[STOW_SITES] = {
+/* The same sites, short enough to sit inside a refusal's sentence. */
+static const char *const g_forced_short[FORCED_SITES] = {
     "stow site forced by flag 0x4",
     "stow site forced by flag 0x10, first",
-    "stow site forced by flag 0x10, second"
+    "stow site forced by flag 0x10, second",
+    "draw site forced by an attack target",
+    "draw site forced by flag 0x20",
+    "attack-start draw site",
+    "attacker-state draw site",
+    "spell draw site, local",
+    "spell draw site, other caster",
+    "cast-kit draw site"
 };
+/* The name each site gets in a short line -- the install line prints it next to
+ * the site's full name, and the stats line's hooks= and flags= fields are lists
+ * of these. A group letter with the site's place in that group is enough here:
+ * twelve single letters would be twelve names nothing maps, while t1..t5 and
+ * o1..o5 say which of the two machineries the site belongs to, which is what
+ * the mode file's site letters ask for, and the place is what the install line
+ * and this file's table agree on. */
+static const char *const g_forced_letter[FORCED_SITES] = {
+    "t1", "t2", "t3", "t4", "t5", "o1", "o2", "o3", "o4", "o5"
+};
+
+/* Which pinned window a site carries, in one place so the pins, the site check and
+ * the hook cannot disagree about it. */
+#define FORCED_PIN_BYTES 8u
+static const unsigned char *ForcedPin(unsigned k)
+{
+    switch (g_forced_pin[k]) {
+    case 1u:  return k_draw_melee_call;
+    case 2u:  return k_draw_ranged_call;
+    case 3u:  return k_draw_ranged_edi_call;
+    default:  return k_stow_call;
+    }
+}
 
 /* Everything that changes a unit's weapons, in one place, and its two halves. */
 #define ADDR_SET_SHEATHE_STATE      0x611cf0u
@@ -462,13 +594,13 @@ static const unsigned char k_landing_reconcile[] = {
 #define STUB_C_SLOT_FLAG    27u
 #define STUB_C_SLOT_RESUME  33u
 
-/* The forced stows, as ONE table laid down three times: all three sites are in
- * the same function, all three move `this` from esi, and all three bake the
- * state as a third `push 0` instead of pushing a register. What differs between
- * the instances is which detour it calls, whose flag that detour writes, and
- * where its ret goes back, and all three of those are slots -- which is why one
- * table and three instances is enough here where the two register-form sites
- * need two.
+/* The forced-state sites, as ONE table laid down FORCED_SITES times: every site of
+ * this shape is in a function that moves `this` from a register two bytes before
+ * its call and bakes the state as a third `push imm8`, so what differs between the
+ * instances is which detour it calls, whose flag that detour writes, where its
+ * ret goes back, which register `this` came in and which state the site baked --
+ * and all five of those are slots, which is why one table is enough here where the
+ * two register-form sites need two.
  *
  * Shape, and why it is 43 bytes where the register-form landings are 38: the
  * state is not in a register, so writing it is the 10-byte mov m32,imm32 rather
@@ -488,51 +620,58 @@ static const unsigned char k_landing_reconcile[] = {
  *
  *     60                 pushad
  *     9C                 pushfd
- *     89 35 <disp32>     mov  dword [g_arg_unit],  esi      slot UNIT
+ *     89 <modrm> <disp32>
+ *                        mov  dword [g_arg_unit],  esi      slot UNIT_REG is the
+ *                        modrm, slot UNIT the address      <reg>, which the site
+ *                                                          moves into ecx
  *     C7 05 <disp32> <imm32>
- *                        mov  dword [g_arg_state], 0        slot STATE, the imm is a literal
- *     B8 <imm32>         mov  eax, <DetourStow*>            slot DETOUR
+ *                        mov  dword [g_arg_state], 0        slot STATE, the imm is
+ *                        a literal, slot STATE_IMM          the state the site baked
+ *     B8 <imm32>         mov  eax, <DetourForced*>          slot DETOUR
  *     FF D0              call eax
  *     9D 61              popfd / popad
  *     6A 01              push 1     the site's own send
- *     FF 35 <disp32>     push dword [g_flag_stow_*]         slot FLAG
- *     6A 00              push 0     the state: away, the sheathe direction
- *     68 <imm32>         push <resume> = the site's mov ecx,esi
+ *     FF 35 <disp32>     push dword [g_flag_forced[k]]      slot FLAG
+ *     6A 00              push 0     the state the site baked
+ *     68 <imm32>         push <resume> = the site's mov ecx,<reg>
  *     C3                 ret        -> that mov, then the client's own E8
  */
-static const unsigned char k_landing_stow[] = {
+static const unsigned char k_landing_forced[] = {
     0x60,                                                          /* pushad */
     0x9C,                                                          /* pushfd */
-    0x89, 0x35, 0x00, 0x00, 0x00, 0x00,   /* mov [g_arg_unit],  esi   slot UNIT   */
+    0x89, 0x35, 0x00, 0x00, 0x00, 0x00,   /* mov [g_arg_unit], <reg> slots UNIT_REG */
     0xC7, 0x05, 0x00, 0x00, 0x00, 0x00,   /* mov [g_arg_state], imm32 slot STATE  */
-    0x00, 0x00, 0x00, 0x00,               /* that imm32: 0, the state the site baked */
+    0x00, 0x00, 0x00, 0x00,               /* that imm32: slot STATE_IMM, the state */
     0xB8, 0x00, 0x00, 0x00, 0x00,         /* mov eax, <detour>       slot DETOUR */
     0xFF, 0xD0,                            /* call eax                              */
     0x9D, 0x61,                            /* popfd / popad                         */
     0x6A, 0x01,                            /* push 1     (the site's send)          */
-    0xFF, 0x35, 0x00, 0x00, 0x00, 0x00,   /* push [g_flag_stow_*]     slot FLAG    */
-    0x6A, 0x00,                            /* push 0     (the state: away)          */
+    0xFF, 0x35, 0x00, 0x00, 0x00, 0x00,   /* push [g_flag_forced[k]]   slot FLAG   */
+    0x6A, 0x00,                            /* push 0     (the state)                */
     0x68, 0x00, 0x00, 0x00, 0x00,         /* push <resume>            slot RESUME */
     0xC3                                   /* ret                                   */
 };
-#define STUB_STOW_BYTES 43u
-#define STUB_S_SLOT_UNIT    4u
-#define STUB_S_SLOT_STATE   10u
-#define STUB_S_SLOT_DETOUR  19u
-#define STUB_S_SLOT_FLAG    31u
-#define STUB_S_SLOT_RESUME  38u
-#define STUB_S_BYTE_SEND    28u    /* the immediate of the landing's own push 1 */
-#define STUB_S_BYTE_STATE   36u   /* the immediate of the landing's own push 0 */
-#define STUB_S_BYTE_STATE_IMM (STUB_S_SLOT_STATE + 4u) /* the mov's imm32 */
+#define STUB_FORCED_BYTES 43u
+#define STUB_F_SLOT_UNIT_REG 3u     /* the modrm of mov [disp32],<reg> */
+#define STUB_F_SLOT_UNIT    4u
+#define STUB_F_SLOT_STATE   10u
+#define STUB_F_SLOT_STATE_IMM (STUB_F_SLOT_STATE + 4u) /* the mov's imm32 */
+#define STUB_F_SLOT_DETOUR  19u
+#define STUB_F_SLOT_FLAG    31u
+#define STUB_F_SLOT_RESUME  38u
+#define STUB_F_BYTE_SEND    28u    /* the immediate of the landing's own push 1 */
+#define STUB_F_BYTE_STATE   36u   /* the immediate of the landing's own push <state> */
 
 /* Where each landing sits in the page, so the log can name one page and a
- * landing's address is not a number spelled out in three places. The three
- * forced stows are 64 apart and the predicate stub follows them: the whole
- * page needs 331 of its 0x1000 bytes. */
+ * landing's address is not a number spelled out in three places. The forced-state
+ * sites are 64 apart and the predicate stub follows them, so the page is used up
+ * in table order and STUB_PAGE_ACTIVE says where the last thing in it starts:
+ * 779 of its 0x1000 bytes for the two register-form landings, ten forced-state
+ * landings and the stub. */
 #define STUB_PAGE_WATCHER   0u
 #define STUB_PAGE_RECONCILE 64u
-#define STUB_PAGE_STOW      128u
-#define STUB_PAGE_ACTIVE    320u
+#define STUB_PAGE_FORCED    128u
+#define STUB_PAGE_ACTIVE    (STUB_PAGE_FORCED + 64u * FORCED_SITES)
 
 /* The predicate stub, in the same page: the client's own "is this the unit you
  * control" is a thiscall (`this` in ecx, eax answers), so the landing page
@@ -573,7 +712,9 @@ static DWORD g_when_mask = WHEN_DRAW | WHEN_STOW; /* 'd' and 'z': which directio
 static int g_need_alive;          /* 'h': a unit at or below 0 health is skipped */
 static int g_want_watcher;        /* which sites this mode asked for       */
 static int g_want_reconcile;
-static int g_want_stow;           /* 't': the reconcile's forced stows are hooked */
+static int g_want_forced[FORCED_SITES]; /* one per forced-state site, set from its
+                                          * group letter: 't' the reconcile's, 'o'
+                                          * the play's */
 static int g_controls = 1;        /* 'q' in the mode file sets this to 0 */
 static int g_controls_refused;    /* the "no controls" line is logged once */
 static int g_anim_allowed = 1;    /* the rung and the in-game control agree */
@@ -581,7 +722,7 @@ static int g_ready;               /* the landings are live: set after install */
 static unsigned char *g_page;     /* the executable page holding the landings */
 static unsigned char *g_stub_watcher;   /* this run's landing for each site  */
 static unsigned char *g_stub_reconcile;
-static unsigned char *g_stub_stow[STOW_SITES]; /* the three forced stows' copies */
+static unsigned char *g_stub_forced[FORCED_SITES]; /* one copy each of the forced-state landing */
 static unsigned char *g_stub_active;    /* the predicate stub in the page */
 
 /* What the resumed call gets, one per site so the two cannot race each other
@@ -591,22 +732,71 @@ static unsigned char *g_stub_active;    /* the predicate stub in the page */
 static volatile DWORD g_flag_watcher = 1u;
 static volatile DWORD g_flag_reconcile = 1u;
 
-/* One flag for each forced stow too, for the same reason: a decision made for
- * one site is only ever handed to that site, so an animated change at 0x5fe073
- * cannot be what the hook at 0x5fdfb9 then reads. */
-static volatile DWORD g_flag_stow_4 = 1u;       /* the flag-0x4 stow at 0x5fdfb9 */
-static volatile DWORD g_flag_stow_10 = 1u;      /* the flag-0x10 stow at 0x5fe073 */
-static volatile DWORD g_flag_stow_10_other = 1u; /* the flag-0x10 stow at 0x5fe118 */
+/* One flag for each forced-state site too, for the same reason: a decision made
+ * for one site is only ever handed to that site, so an animated change at 0x5fe073
+ * cannot be what the hook at 0x5fdfb9 then reads. The array is in the site table's
+ * order, which is the order the log and the stats line walk too. */
+static volatile DWORD g_flag_forced[FORCED_SITES] = {
+    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u
+};
+
+/* Any forced-state site at all, which is what says whether a page is needed: the
+ * two letters of the mode grammar each ask for a run of the table rather than one
+ * site, so the question is about the whole table. */
+static int AnyForcedWanted(void)
+{
+    unsigned k;
+
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (g_want_forced[k])
+            return 1;
+    }
+    return 0;
+}
+
+/* Whether one of the two groups the grammar's site letters stand for has a
+ * hooked site, which is what the mode line and the install line print: the
+ * letter names a machinery, so the line says whether that machinery has a hook
+ * rather than naming ten sites. */
+static int GroupWanted(char group)
+{
+    unsigned k;
+
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (g_want_forced[k] && g_forced_group[k] == group)
+            return 1;
+    }
+    return 0;
+}
 
 /* The detours, in prototype form: BuildStub takes their addresses while it lays
  * the landing tables down, and they are defined below it, so the compiler needs
  * to know them first. Both take nothing, which is the whole point of the design
- * above. */
+ * above. One per forced-state site because a detour is the only thing that pairs
+ * a landing with the site it answers for: it names that site and writes that
+ * site's flag. */
 static void DetourWatcher(void);
 static void DetourReconcile(void);
-static void DetourStowFlag4(void);
-static void DetourStowFlag10(void);
-static void DetourStowFlag10Other(void);
+static void DetourForced0(void);
+static void DetourForced1(void);
+static void DetourForced2(void);
+static void DetourForced3(void);
+static void DetourForced4(void);
+static void DetourForced5(void);
+static void DetourForced6(void);
+static void DetourForced7(void);
+static void DetourForced8(void);
+static void DetourForced9(void);
+
+/* The detour each forced-state site's landing calls, in the site table's order.
+ * The landing's DETOUR and FLAG slots are filled from the same index, which is
+ * what pairs a landing with the flag its detour writes: a landing that called
+ * another site's detour would hand this site a decision made for a different
+ * unit's gates. */
+static void (*const k_detour_forced[FORCED_SITES])(void) = {
+    DetourForced0, DetourForced1, DetourForced2, DetourForced3, DetourForced4,
+    DetourForced5, DetourForced6, DetourForced7, DetourForced8, DetourForced9
+};
 
 /* What the landings were last handed. volatile because the store is made by
  * the landing's own machine code, and because any thread that updates a unit
@@ -617,7 +807,8 @@ static volatile DWORD g_arg_unit;  /* the landing stores these two, then calls *
 static volatile DWORD g_arg_state;
 static volatile DWORD g_seen_unit;
 static volatile DWORD g_seen_state;
-/* The site's setter call, not a letter: five sites are hooked now, and the
+/* The site's setter call, not a letter: twelve sites can be hooked now, and the
+ * install line and every hook line print the addresses, so an address names one
  * install line and every hook line print the addresses, so an address names one
  * site to a crash report where a letter would need a legend of its own. */
 static volatile DWORD g_seen_site_at;
@@ -745,9 +936,52 @@ static void LogFirstCall(const char *site_name, DWORD unit, DWORD state)
     LogMsg(msg);
 }
 
+/* A line's list of sites, as their letters: 'w' the watcher and 'c' the
+ * reconcile's fallback keep a single letter, and a forced-state site is named
+ * by g_forced_letter. The list is only ever of the sites this run was asked to
+ * hook, so a hooks= field reads as what the mode file's letters settled on and
+ * a flags= field reads as which of those sites are currently handed the
+ * animation rather than the stock at-once change -- a site that has not been
+ * visited since the install is still at the stock 1 and is not in that list.
+ * Nothing to list writes one '-', which is what keeps a stats field from
+ * reading as an empty one. */
+static void SiteLetters(char *out, unsigned n, int only_animated)
+{
+    unsigned k;
+    size_t used = 0u;
+
+    if (n == 0u)
+        return;
+    out[0] = '\0';
+    if (g_want_watcher && (!only_animated || (DWORD)g_flag_watcher == 0u)) {
+        if (used + 1u < n)
+            out[used++] = 'w';
+    }
+    if (g_want_reconcile && (!only_animated || (DWORD)g_flag_reconcile == 0u)) {
+        if (used + 1u < n)
+            out[used++] = 'c';
+    }
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
+        if (only_animated && (DWORD)g_flag_forced[k] != 0u)
+            continue;
+        if (used + 2u >= n)
+            break;
+        out[used++] = g_forced_letter[k][0];
+        out[used++] = g_forced_letter[k][1];
+    }
+    out[used] = '\0';
+    if (used == 0u && n > 1u) {
+        out[0] = '-';
+        out[1] = '\0';
+    }
+}
+
 static void LogTally(void)
 {
     char msg[512];
+    char letters[32];
 
     if (!g_verbose)
         return;
@@ -763,19 +997,17 @@ static void LogTally(void)
         LogMsg(msg);
         return;
     }
+    SiteLetters(letters, sizeof letters, 1);
     snprintf(msg, sizeof msg,
-             "the landings ran %u times: the last was the site at %#x, unit %#x, state"
-             " %u, and the flags the resumed calls got were %u for the watcher, %u"
-             " for the reconcile's fallback and %u, %u, %u for the three forced stows"
-             " (1 is the stock at-once change, 0 is animated)."
-             " of the visits that reached a unit, %u were refused by the kind gate,"
-             " %u by the class list, %u by the cap, %u because the change was the"
-             " other direction and %u because the unit was at or below 0 health,"
-             " and %u different units were given the animation",
+             "the landings ran %u times: the last was the site at %#x, unit %#x,"
+             " state %u, and the sites whose resumed calls were last handed the"
+             " animation instead of the stock at-once change are %s."
+             " of the visits that reached a unit, %u were refused by the kind"
+             " gate, %u by the class list, %u by the cap, %u because the change"
+             " was the other direction and %u because the unit was at or below"
+             " 0 health, and %u different units were given the animation",
              (unsigned)g_visits, (unsigned)g_seen_site_at, g_seen_unit, g_seen_state,
-             (unsigned)g_flag_watcher, (unsigned)g_flag_reconcile,
-             (unsigned)g_flag_stow_4, (unsigned)g_flag_stow_10,
-             (unsigned)g_flag_stow_10_other,
+             letters,
              (unsigned)g_refused_kind, (unsigned)g_refused_class,
              (unsigned)g_refused_limit, (unsigned)g_refused_dir,
              (unsigned)g_refused_alive, (unsigned)g_animated_n);
@@ -827,7 +1059,8 @@ static int BuildStub(void)
     unsigned char *page;
     unsigned char want_w[STUB_LANDING_BYTES];
     unsigned char want_c[STUB_LANDING_BYTES];
-    unsigned char want_s[STOW_SITES][STUB_STOW_BYTES];
+    unsigned char want_f[FORCED_SITES][STUB_FORCED_BYTES];
+    const unsigned char *pin;
     DWORD detour_addr;
     DWORD value;
     DWORD resume_w;
@@ -837,7 +1070,7 @@ static int BuildStub(void)
     unsigned k;
     char msg[512];
 
-    if (!g_want_watcher && !g_want_reconcile && !g_want_stow) {
+    if (!g_want_watcher && !g_want_reconcile && !AnyForcedWanted()) {
         LogMsg(STAMP " no site was asked for: nothing to install");
         return 0;
     }
@@ -848,7 +1081,7 @@ static int BuildStub(void)
      * .dll ships) */
     if (sizeof k_landing_watcher != STUB_LANDING_BYTES
         || sizeof k_landing_reconcile != STUB_LANDING_BYTES
-        || sizeof k_landing_stow != STUB_STOW_BYTES
+        || sizeof k_landing_forced != STUB_FORCED_BYTES
         || sizeof k_stub_active != STUB_ACTIVE_BYTES) {
         LogMsg(STAMP " a landing table and its own _BYTES define disagree: refusing to patch");
         return 0;
@@ -863,34 +1096,55 @@ static int BuildStub(void)
         || k_landing_reconcile[STUB_C_SLOT_RESUME - 1u] != 0x68u
         || k_landing_reconcile[STUB_C_SLOT_UNIT - 1u] != 0x35u
         || k_landing_reconcile[STUB_C_SLOT_STATE - 1u] != 0x05u
-        || k_landing_stow[STUB_S_SLOT_DETOUR - 1u] != 0xB8u
-        || k_landing_stow[STUB_S_SLOT_FLAG - 1u] != 0x35u
-        || k_landing_stow[STUB_S_SLOT_RESUME - 1u] != 0x68u
-        || k_landing_stow[STUB_S_SLOT_UNIT - 1u] != 0x35u
-        || k_landing_stow[STUB_S_SLOT_STATE - 1u] != 0x05u
-        || k_landing_stow[STUB_S_SLOT_STATE - 2u] != 0xC7u) {
+        || k_landing_forced[STUB_F_SLOT_DETOUR - 1u] != 0xB8u
+        || k_landing_forced[STUB_F_SLOT_FLAG - 1u] != 0x35u
+        || k_landing_forced[STUB_F_SLOT_RESUME - 1u] != 0x68u
+        || k_landing_forced[STUB_F_SLOT_UNIT - 1u] != 0x35u
+        || k_landing_forced[STUB_F_SLOT_UNIT_REG - 1u] != 0x89u
+        || k_landing_forced[STUB_F_SLOT_STATE - 1u] != 0x05u
+        || k_landing_forced[STUB_F_SLOT_STATE - 2u] != 0xC7u) {
         LogMsg(STAMP " a landing slot does not sit on a zeroed imm32 operand of its own"
                      " instruction: install would write an address into the middle of an"
                      " instruction");
         return 0;
     }
 
-    /* the forced stow landing has to hand the site the same send and the same
-     * baked state its own pinned pushes were read as, because the hook takes
-     * those pushes away and the landing's own pushes are what the resumed call
-     * gets: a landing that re-pushed the wrong immediate is a setter call with
-     * arguments the site never had, and the refusal says so before any hook
-     * exists. The state is checked twice, in the mov that tells the detour
-     * which direction was asked about and in the push the site gets. */
-    value = 0u;
-    memcpy(&value, (const void *)(k_landing_stow + STUB_S_BYTE_STATE_IMM), 4u);
-    if (k_stow_call[4u] != 0x6Au
-        || (DWORD)k_stow_call[5u] != value
-        || k_landing_stow[STUB_S_BYTE_SEND] != k_stow_call[1u]
-        || k_landing_stow[STUB_S_BYTE_STATE] != k_stow_call[5u]) {
-        LogMsg(STAMP " the forced stow landing does not re-push what its site's own pinned"
-                     " pushes were: the resumed call would get arguments the site never had");
+    /* the four pinned windows have to be the eight bytes the hook of these
+     * sites covers, or a pin that grew would be compared over the wrong length
+     * and the hook would sit off the instruction it was written for */
+    if (sizeof k_stow_call != FORCED_PIN_BYTES
+        || sizeof k_draw_melee_call != FORCED_PIN_BYTES
+        || sizeof k_draw_ranged_call != FORCED_PIN_BYTES
+        || sizeof k_draw_ranged_edi_call != FORCED_PIN_BYTES) {
+        LogMsg(STAMP " a pinned window of the forced-state sites is not the 8 bytes the hook covers: refusing to patch");
         return 0;
+    }
+
+    /* every row of the forced-state table has to describe the pinned window it is
+     * paired with, before any page is asked for, because the landing is one table
+     * and the rows are what make its instances differ: the state the site baked, the
+     * push that carries it, and the register the site moves into ecx two bytes
+     * before its call, which is both the register the landing stores the unit from
+     * and the two bytes the resume walks back into. A row that disagrees with its
+     * pin is a table someone edited rather than a fact about the client, and the
+     * resumed call would then get arguments the site never had -- or store the unit
+     * a landing never saw. */
+    for (k = 0u; k < FORCED_SITES; k++) {
+        pin = ForcedPin(k);
+        if (pin[4u] != 0x6Au
+            || pin[6u] != 0x8Bu
+            || pin[7u] != g_forced_this[k]
+            || (DWORD)pin[5u] != (DWORD)g_forced_state[k]
+            || g_forced_state[k] > 2u) {
+            snprintf(msg, sizeof msg,
+                     "the forced-state site at %#x does not agree with the pinned"
+                     " window it is paired with: its state, its third push or the"
+                     " register it moves into ecx is not what its table row says,"
+                     " refusing to patch",
+                     (unsigned)g_forced_call[k]);
+            LogMsg(msg);
+            return 0;
+        }
     }
 
     /* the page. PAGE_EXECUTE_READWRITE is a LEVEL, not a bit-or, from the same
@@ -950,36 +1204,54 @@ static int BuildStub(void)
         g_stub_reconcile = page + STUB_PAGE_RECONCILE;
     }
 
-    /* the three forced stows: one table, three copies 64 bytes apart, each
-     * filled with its own detour, its own flag and its own resume. The detour
-     * and the flag are picked by the same index, which is what pairs a landing
-     * with the flag its detour writes: a landing that read another site's flag
-     * would hand the site a decision made for a different unit's gates. */
-    if (g_want_stow) {
-        for (k = 0u; k < STOW_SITES; k++) {
-            memcpy(want_s[k], k_landing_stow, sizeof k_landing_stow);
-            detour_addr = (k == 0u) ? (DWORD)(size_t)DetourStowFlag4
-                        : (k == 1u) ? (DWORD)(size_t)DetourStowFlag10
-                        : (DWORD)(size_t)DetourStowFlag10Other;
-            memcpy(want_s[k] + STUB_S_SLOT_DETOUR, &detour_addr, 4u);
-            value = (k == 0u) ? (DWORD)(size_t)&g_flag_stow_4
-                  : (k == 1u) ? (DWORD)(size_t)&g_flag_stow_10
-                  : (DWORD)(size_t)&g_flag_stow_10_other;
-            memcpy(want_s[k] + STUB_S_SLOT_FLAG, &value, 4u);
-            value = (DWORD)(size_t)&g_arg_unit;
-            memcpy(want_s[k] + STUB_S_SLOT_UNIT, &value, 4u);
-            value = (DWORD)(size_t)&g_arg_state;
-            memcpy(want_s[k] + STUB_S_SLOT_STATE, &value, 4u);
-            /* the resume of a stow site is its call minus 2, the mov that puts
-             * `this` in ecx: the hook stood one byte before that pair's start,
-             * on the site's first push, and left the third push's immediate as
-             * a byte the resume walks past */
-            value = (DWORD)(g_stow_call[k] - 2u);
-            memcpy(want_s[k] + STUB_S_SLOT_RESUME, &value, 4u);
-            memcpy(page + STUB_PAGE_STOW + 64u * k, want_s[k],
-                   sizeof k_landing_stow);
-            g_stub_stow[k] = page + STUB_PAGE_STOW + 64u * k;
+    /* the forced-state sites: one table, one copy each 64 bytes apart, each filled
+     * with its own detour, its own flag, its own resume, the register its site
+     * moves into ecx and the state its third push baked. The detour and the flag
+     * come from the same index, which is what pairs a landing with the flag its
+     * detour writes: a landing that read another site's flag would hand the site a
+     * decision made for a different unit's gates. The state and the register are
+     * the two slots that make one table serve both directions and both functions
+     * rather than one table per shape. */
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
+        pin = ForcedPin(k);
+        memcpy(want_f[k], k_landing_forced, sizeof k_landing_forced);
+        want_f[k][STUB_F_SLOT_UNIT_REG] = g_forced_this[k];
+        detour_addr = (DWORD)(size_t)k_detour_forced[k];
+        memcpy(want_f[k] + STUB_F_SLOT_DETOUR, &detour_addr, 4u);
+        value = (DWORD)(size_t)&g_flag_forced[k];
+        memcpy(want_f[k] + STUB_F_SLOT_FLAG, &value, 4u);
+        value = (DWORD)(size_t)&g_arg_unit;
+        memcpy(want_f[k] + STUB_F_SLOT_UNIT, &value, 4u);
+        value = (DWORD)(size_t)&g_arg_state;
+        memcpy(want_f[k] + STUB_F_SLOT_STATE, &value, 4u);
+        value = (DWORD)g_forced_state[k];
+        memcpy(want_f[k] + STUB_F_SLOT_STATE_IMM, &value, 4u);
+        /* the resume of a forced-state site is its call minus 2, the mov that puts
+         * `this` in ecx: the hook stood one byte before that pair's start, on the
+         * site's first push, and left the third push's immediate as a byte the
+         * resume walks past */
+        value = (DWORD)(g_forced_call[k] - 2u);
+        memcpy(want_f[k] + STUB_F_SLOT_RESUME, &value, 4u);
+        /* the landing has to hand the site the send and the state its own pinned
+         * pushes were read as, and the register its own mov used: read out of the
+         * copy that is about to go into the page, not out of the table, whose
+         * slots are still zeroes */
+        if (want_f[k][STUB_F_BYTE_SEND] != pin[1u]
+            || want_f[k][STUB_F_BYTE_STATE] != pin[5u]
+            || want_f[k][STUB_F_SLOT_UNIT_REG] != pin[7u]) {
+            snprintf(msg, sizeof msg,
+                     "the forced-state landing for the site at %#x does not re-push"
+                     " the send and the state its own pinned pushes carried: the"
+                     " resumed call would get arguments the site never had",
+                     (unsigned)g_forced_call[k]);
+            LogMsg(msg);
+            return 0;
         }
+        memcpy(page + STUB_PAGE_FORCED + 64u * k, want_f[k],
+               sizeof k_landing_forced);
+        g_stub_forced[k] = page + STUB_PAGE_FORCED + 64u * k;
     }
 
     /* the predicate stub: its jmp slot is a displacement from where it sits, so
@@ -1008,14 +1280,16 @@ static int BuildStub(void)
         LogMsg(STAMP " a landing in the page is not what was laid down: refusing to hook a page that does not hold its own landings");
         return 0;
     }
-    for (k = 0u; g_want_stow && k < STOW_SITES; k++) {
-        if (memcmp(page + STUB_PAGE_STOW + 64u * k, want_s[k],
-                   sizeof k_landing_stow) != 0) {
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
+        if (memcmp(page + STUB_PAGE_FORCED + 64u * k, want_f[k],
+                   sizeof k_landing_forced) != 0) {
             snprintf(msg, sizeof msg,
-                     "the forced stow landing at %#x is not what was laid down:"
-                     " refusing to hook a page that does not hold its own"
-                     " landing",
-                     (unsigned)(size_t)(page + STUB_PAGE_STOW + 64u * k));
+                     "the forced-state landing for the site at %#x is not what was"
+                     " laid down: refusing to hook a page that does not hold its"
+                     " own landing",
+                     (unsigned)g_forced_call[k]);
             LogMsg(msg);
             return 0;
         }
@@ -1034,33 +1308,35 @@ static int BuildStub(void)
         LogMsg(STAMP " a landing does not resume at the two bytes its hook left intact: refusing to hook it");
         return 0;
     }
-    for (k = 0u; g_want_stow && k < STOW_SITES; k++) {
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
         resume = 0u;
-        memcpy(&resume, (const void *)(g_stub_stow[k] + STUB_S_SLOT_RESUME), 4u);
-        if (resume != (DWORD)(g_stow_call[k] - 2u)) {
+        memcpy(&resume, (const void *)(g_stub_forced[k] + STUB_F_SLOT_RESUME), 4u);
+        if (resume != (DWORD)(g_forced_call[k] - 2u)) {
             snprintf(msg, sizeof msg,
-                     "the forced stow landing at %#x resumes at %#x, not at the"
-                     " two bytes its hook left intact at %#x: refusing to hook"
-                     " it",
-                     (unsigned)(size_t)g_stub_stow[k], (unsigned)resume,
-                     (unsigned)(g_stow_call[k] - 2u));
+                     "the forced-state landing for the site at %#x resumes at %#x,"
+                     " not at the two bytes its hook left intact at %#x: refusing"
+                     " to hook it",
+                     (unsigned)g_forced_call[k], (unsigned)resume,
+                     (unsigned)(g_forced_call[k] - 2u));
             LogMsg(msg);
             return 0;
         }
     }
 
-    /* one line per landing, read back from the page: five sites are hooked now,
-     * and one sentence holding ten addresses is harder to read against a crash
-     * report than one line per landing */
+    /* one line per landing, read back from the page: twelve sites can be hooked
+     * now, and one sentence holding all of their addresses is harder to read
+     * against a crash report than one line per landing */
     snprintf(msg, sizeof msg,
              "the landings are in a page at %#x of %#x bytes: %u for the watcher,"
-             " %u for the reconcile's fallback, %u each for the %u forced stows,"
-             " and the predicate stub at %#x tail-calls the client's"
-             " IsActivePlayerUnit at %#x",
+             " %u for the reconcile's fallback, %u each for the %u forced-state"
+             " sites 64 apart, and the predicate stub at %#x tail-calls the"
+             " client's IsActivePlayerUnit at %#x",
              (unsigned)(size_t)g_page, 0x1000u,
              (unsigned)sizeof k_landing_watcher,
              (unsigned)sizeof k_landing_reconcile,
-             (unsigned)sizeof k_landing_stow, (unsigned)STOW_SITES,
+             (unsigned)sizeof k_landing_forced, (unsigned)FORCED_SITES,
              (unsigned)(size_t)g_stub_active,
              (unsigned)ADDR_IS_ACTIVE_PLAYER_UNIT);
     LogMsg(msg);
@@ -1072,10 +1348,13 @@ static int BuildStub(void)
         LogLanding("reconcile fallback", g_stub_reconcile, STUB_C_SLOT_DETOUR,
                    STUB_C_SLOT_FLAG, STUB_C_SLOT_RESUME,
                    (unsigned)sizeof k_landing_reconcile);
-    for (k = 0u; g_want_stow && k < STOW_SITES; k++)
-        LogLanding(g_stow_name[k], g_stub_stow[k], STUB_S_SLOT_DETOUR,
-                   STUB_S_SLOT_FLAG, STUB_S_SLOT_RESUME,
-                   (unsigned)sizeof k_landing_stow);
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
+        LogLanding(g_forced_name[k], g_stub_forced[k], STUB_F_SLOT_DETOUR,
+                   STUB_F_SLOT_FLAG, STUB_F_SLOT_RESUME,
+                   (unsigned)sizeof k_landing_forced);
+    }
     if (g_verbose) {
         if (g_want_watcher)
             LogHex("the watcher landing's bytes", g_stub_watcher,
@@ -1083,9 +1362,12 @@ static int BuildStub(void)
         if (g_want_reconcile)
             LogHex("the reconcile landing's bytes", g_stub_reconcile,
                    (unsigned)sizeof k_landing_reconcile);
-        for (k = 0u; g_want_stow && k < STOW_SITES; k++)
-            LogHex(g_stow_name[k], g_stub_stow[k],
-                   (unsigned)sizeof k_landing_stow);
+        for (k = 0u; k < FORCED_SITES; k++) {
+            if (!g_want_forced[k])
+                continue;
+            LogHex(g_forced_name[k], g_stub_forced[k],
+                   (unsigned)sizeof k_landing_forced);
+        }
         LogHex("the predicate stub's bytes", g_stub_active,
                (unsigned)sizeof k_stub_active);
     }
@@ -1174,7 +1456,7 @@ static int CheckSite(DWORD hook_at, DWORD site, const unsigned char *pin,
 /* Which landing a site's hook jumps to, in one place so PatchHook and the
  * install cannot disagree about it: the answer is always the copy BuildStub
  * laid down in the page, looked up by the site's own address rather than by a
- * letter, now that five sites share these two functions. */
+ * letter, now that twelve sites share these two functions. */
 static unsigned char *LandingFor(DWORD site)
 {
     unsigned k;
@@ -1183,9 +1465,9 @@ static unsigned char *LandingFor(DWORD site)
         return g_stub_watcher;
     if (site == ADDR_RECONCILE_SITE)
         return g_stub_reconcile;
-    for (k = 0u; k < STOW_SITES; k++) {
-        if (g_stow_call[k] == site)
-            return g_stub_stow[k];
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (g_forced_call[k] == site)
+            return g_stub_forced[k];
     }
     return 0;
 }
@@ -1287,11 +1569,11 @@ static void ParseGrammar(const char *buf, size_t n, int allow_rung, int allow_si
     char want_mode;
     int seen_rung;
     int verbose, all_units, creature_only;
-    int pick_watcher, pick_reconcile, pick_stow;
+    int pick_watcher, pick_reconcile, pick_forced_t, pick_forced_o;
     int controls;
     int seen_dir, alive;
     DWORD dir_mask, class_mask, limit;
-    unsigned id, digits;
+    unsigned id, digits, s;
     char msg[256];
 
     want_mode = 'f';
@@ -1303,7 +1585,8 @@ static void ParseGrammar(const char *buf, size_t n, int allow_rung, int allow_si
     limit = 0u;
     pick_watcher = 0;
     pick_reconcile = 0;
-    pick_stow = 0;
+    pick_forced_t = 0;
+    pick_forced_o = 0;
     controls = 1;
     seen_dir = 0;
     alive = 0;
@@ -1319,13 +1602,25 @@ static void ParseGrammar(const char *buf, size_t n, int allow_rung, int allow_si
             continue;
         }
         if (allow_sites && seen_rung && (buf[i] == 'w' || buf[i] == 'c'
-                                         || buf[i] == 't')) {
+                                         || buf[i] == 't' || buf[i] == 'o')) {
+            /* w and c are the two sites whose state comes in a register, and
+             * they are hooked one each. The forced-state sites are hooked as
+             * two groups rather than one per site: t is the reconcile's five,
+             * which the weapon flags of the animation the key bone armed drive,
+             * and o is the five the client's play makes -- an attack, an
+             * attacker-state message, a spell cast. What a player can ask for
+             * is which of these two machineries gets the animation, and the
+             * direction letters already say which way the weapons go at any of
+             * them, so one letter per machinery is enough and one per site
+             * would be ten letters nothing maps. */
             if (buf[i] == 'w')
                 pick_watcher = 1;
             else if (buf[i] == 'c')
                 pick_reconcile = 1;
+            else if (buf[i] == 't')
+                pick_forced_t = 1;
             else
-                pick_stow = 1;
+                pick_forced_o = 1;
             continue;
         }
         if (buf[i] == 'p') {
@@ -1445,8 +1740,8 @@ static void ParseGrammar(const char *buf, size_t n, int allow_rung, int allow_si
         }
         snprintf(msg, sizeof msg,
                  "%s: the letter %c is not a rung or a site or a unit or a"
-                 " direction or a condition (n, s, a, f then w, c, t then p, k, v,"
-                 " q, d, z, h then #ids and x<n>), using the default rung f and"
+                 " direction or a condition (n, s, a, f then w, c, t, o then p, k,"
+                 " v, q, d, z, h then #ids and x<n>), using the default rung f and"
                  " reading the rest of the string",
                  src, buf[i]);
         LogMsg(msg);
@@ -1462,10 +1757,18 @@ static void ParseGrammar(const char *buf, size_t n, int allow_rung, int allow_si
     g_unit_limit = limit;
     g_when_mask = dir_mask;
     g_need_alive = alive;
-    if (allow_sites && (pick_watcher || pick_reconcile || pick_stow)) {
+    if (allow_sites && (pick_watcher || pick_reconcile || pick_forced_t
+                        || pick_forced_o)) {
+        /* a string that names any site at all replaces the whole selection, so
+         * a letter that was left out means that site is not hooked rather than
+         * that it keeps whatever the previous call left behind. The forced
+         * sites get their group's answer, which is what one grammar letter
+         * means for all ten of them. */
+        for (s = 0u; s < FORCED_SITES; s++)
+            g_want_forced[s] = (g_forced_group[s] == 't') ? pick_forced_t
+                                                          : pick_forced_o;
         g_want_watcher = pick_watcher;
         g_want_reconcile = pick_reconcile;
-        g_want_stow = pick_stow;
     }
 }
 
@@ -1886,7 +2189,8 @@ static void WriteStats(void)
     size_t len;
     DWORD str;
     char units[128];
-    char hooks[8];
+    char hooks[32];
+    char flags[32];
     char line[CVAR_STATS_BYTES + 1u];
     char msg[256];
     unsigned used;
@@ -1908,17 +2212,15 @@ static void WriteStats(void)
         return;
     }
     DescribeUnits(units, sizeof units);
-    snprintf(hooks, sizeof hooks, "%c%c%c",
-             g_want_watcher ? 'w' : '-', g_want_reconcile ? 'c' : '-',
-             g_want_stow ? 't' : '-');
+    SiteLetters(hooks, sizeof hooks, 0);
+    SiteLetters(flags, sizeof flags, 1);
     snprintf(line, sizeof line,
              "mode=%c;hooks=%s;anim=%d;units=%s;visits=%d;refused=%d,%d,%d,%d,%d;"
-             "different=%d;flags=%d,%d,%d,%d,%d;lua=%d;page=%x;controls=%d",
+             "different=%d;flags=%s;lua=%d;page=%x;controls=%d",
              g_mode, hooks, g_anim_allowed, units, (int)g_visits,
              (int)g_refused_kind, (int)g_refused_class, (int)g_refused_limit,
              (int)g_refused_dir, (int)g_refused_alive,
-             (int)g_animated_n, (int)g_flag_watcher, (int)g_flag_reconcile,
-             (int)g_flag_stow_4, (int)g_flag_stow_10, (int)g_flag_stow_10_other,
+             (int)g_animated_n, flags,
              g_cvar_lua_since ? 1 : 0, (unsigned)(size_t)g_page, g_controls);
     used = strlen(line);
     if (used > CVAR_STATS_BYTES)
@@ -2107,16 +2409,22 @@ static int LimitRoom(DWORD unit)
  * changes end up, so the state is the whole fact -- 0 away is the sheathe
  * direction and 1 melee or 2 ranged is the unsheathe direction. Unlike the unit
  * gates this one says nothing about the unit: it is the only gate whose refusal
- * is not about a unit the run happened to reach. */
+ * is not about a unit the run happened to reach.
+ *
+ * The test is a mask test and not a shift by the constant: WHEN_STOW and WHEN_DRAW
+ * are the bits of g_when_mask, 1 and 2, and an earlier version shifted the mask
+ * by those values as if they were bit positions, which read bit 1 for the stow
+ * and bit 2 for the draw out of a mask that only ever sets bits 0 and 1. The
+ * default mask 3 then refused every draw before the gate ever looked at a unit,
+ * and `d` kept the stow direction it was never meant to keep -- which is exactly
+ * what the in-game window showed: the draw button changed nothing and the stow
+ * button switched the sheathe direction off. A name that stands for a bit and for
+ * a bit position at once is the trap; one meaning, mask tests only. */
 static int WhenOk(DWORD state)
 {
-    unsigned bit;
-
     if (state == 0u)
-        bit = WHEN_STOW;
-    else
-        bit = WHEN_DRAW;
-    return ((g_when_mask >> bit) & 1u) != 0u;
+        return (g_when_mask & WHEN_STOW) != 0u;
+    return (g_when_mask & WHEN_DRAW) != 0u;
 }
 
 /* The dead-unit condition: UNIT_FIELD_HEALTH, the signed word at [[unit+0x110]+0x40]
@@ -2228,23 +2536,69 @@ static void DetourReconcile(void)
            &g_flag_reconcile);
 }
 
-/* The three forced stows, one detour each: they differ only in which flag they
- * hand Decide, which is the same three-way the landing's slots make, and each
- * names the animation flag that forces its site so the per-change line says
- * which of the three a change came through. */
-static void DetourStowFlag4(void)
+/* The decision one forced-state site's change gets, in one place because all
+ * ten are the same question: which site it was, what forces it and whose flag
+ * it writes are the same row of the site table every time, which is what keeps
+ * a landing's detour, flag and name about one site rather than a landing that
+ * answers for another one. */
+static void DecideForced(unsigned k)
 {
-    Decide(ADDR_RECONCILE_STOW_FLAG4, g_stow_name[0u], &g_flag_stow_4);
+    Decide(g_forced_call[k], g_forced_name[k], &g_flag_forced[k]);
 }
 
-static void DetourStowFlag10(void)
+/* One detour per forced-state site, because the landing's DETOUR and FLAG slots
+ * are filled from the same index and this is the only code that pairs the two:
+ * a landing that called another site's detour would be handed a decision made
+ * for a different unit's gates. They are written out rather than generated, and
+ * each is one line that names its row. */
+static void DetourForced0(void)
 {
-    Decide(ADDR_RECONCILE_STOW_10, g_stow_name[1u], &g_flag_stow_10);
+    DecideForced(0u);
 }
 
-static void DetourStowFlag10Other(void)
+static void DetourForced1(void)
 {
-    Decide(ADDR_RECONCILE_STOW_10_R, g_stow_name[2u], &g_flag_stow_10_other);
+    DecideForced(1u);
+}
+
+static void DetourForced2(void)
+{
+    DecideForced(2u);
+}
+
+static void DetourForced3(void)
+{
+    DecideForced(3u);
+}
+
+static void DetourForced4(void)
+{
+    DecideForced(4u);
+}
+
+static void DetourForced5(void)
+{
+    DecideForced(5u);
+}
+
+static void DetourForced6(void)
+{
+    DecideForced(6u);
+}
+
+static void DetourForced7(void)
+{
+    DecideForced(7u);
+}
+
+static void DetourForced8(void)
+{
+    DecideForced(8u);
+}
+
+static void DetourForced9(void)
+{
+    DecideForced(9u);
 }
 
 /* ------------------------------------------------- the exception instrument */
@@ -2422,6 +2776,7 @@ static int ReadModeFile(void)
     size_t n;
     char msg[256];
     char units[128];
+    unsigned k;
 
     /* the defaults a run gets before the file is read, so a file that says
      * nothing about a letter leaves that letter at its default rather than at
@@ -2437,7 +2792,8 @@ static int ReadModeFile(void)
     g_controls = 1;
     g_want_watcher = 1;
     g_want_reconcile = 1;
-    g_want_stow = 1;
+    for (k = 0u; k < FORCED_SITES; k++)
+        g_want_forced[k] = 1;
 
     if (!g_modePath[0])
         return 1;
@@ -2470,11 +2826,12 @@ static int ReadModeFile(void)
     g_file_verbose = g_verbose;
     DescribeUnits(units, sizeof units);
     snprintf(msg, sizeof msg,
-             "mode: rung %c, sites %s%s%s, units %s, controls %s, logging %s",
+             "mode: rung %c, sites %s%s%s%s, units %s, controls %s, logging %s",
              g_mode,
              g_want_watcher ? "w" : "",
              g_want_reconcile ? "c" : "",
-             g_want_stow ? "t" : "",
+             GroupWanted('t') ? "t" : "",
+             GroupWanted('o') ? "o" : "",
              units,
              g_controls ? "in game" : "none",
              g_verbose ? "verbose" : "quiet");
@@ -2510,18 +2867,18 @@ static int CheckPins(void)
         LogMsg(STAMP " the reconcile's call site is not the pinned pushes: the hook would sit on the wrong instruction, and nothing is installed");
         return 0;
     }
-    /* the three forced stows: one pin, three windows in the same function, so a
-     * client that has the reconcile's prologue but a different set of pushes at
-     * any of the three is a build the mod was not written for and its stow hook
-     * would sit on the wrong instruction */
-    for (k = 0u; k < STOW_SITES; k++) {
-        if (memcmp((const void *)(size_t)(g_stow_call[k] - 8u), k_stow_call,
-                   sizeof k_stow_call) != 0) {
+    /* the forced-state sites: ten of them across four functions, in four
+     * pinned windows, so a client that has the two prologues but different
+     * pushes at any of the ten is a build the mod was not written for and its
+     * hook would sit on the wrong instruction */
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (memcmp((const void *)(size_t)(g_forced_call[k] - 8u), ForcedPin(k),
+                   FORCED_PIN_BYTES) != 0) {
             snprintf(msg, sizeof msg,
-                     "the forced stow at %#x is not the pinned pushes: the hook"
-                     " would sit on the wrong instruction, and nothing is"
+                     "the forced-state site at %#x is not the pinned pushes: the"
+                     " hook would sit on the wrong instruction, and nothing is"
                      " installed",
-                     (unsigned)g_stow_call[k]);
+                     (unsigned)g_forced_call[k]);
             LogMsg(msg);
             return 0;
         }
@@ -2533,7 +2890,7 @@ static void DescribeRung(char rung)
 {
     switch (rung) {
     case 'n':
-        LogMsg(STAMP "rung n only pins the call sites, the three forced stows and their functions: the hooks are not installed at all");
+        LogMsg(STAMP "rung n only pins the call sites, the ten forced-state sites and their functions: the hooks are not installed at all");
         break;
     case 's':
         LogMsg(STAMP "rung s installs the landings and keeps the stock instant for every unit, so nothing about the sheathe behavior should move");
@@ -2612,28 +2969,39 @@ static void LogInstallLine(const char *note)
 {
     char msg[512];
     char units[128];
+    char letters[32];
+    unsigned k;
 
     DescribeUnits(units, sizeof units);
+    SiteLetters(letters, sizeof letters, 0);
     snprintf(msg, sizeof msg,
-             "installed: sheathe.dll for the client, rung %c, sites %s%s%s, units %s,"
-             " logging %s; the server-sheathe-byte watcher at %#x hooks %#x, the"
-             " animation reconcile at %#x hooks %#x for the fallback, and its own"
-             " forced stows are hooked at %#x, %#x and %#x, all of them jumping to"
-             " the landing that resumes at the site's mov ecx,esi just before the"
-             " client's own call to the setter at %#x; the manual toggle is %#x; %s",
-             g_mode,
-             g_want_watcher ? "w" : "", g_want_reconcile ? "c" : "",
-             g_want_stow ? "t" : "",
-             units,
+             "installed: sheathe.dll for the client, rung %c, sites %s, units %s,"
+             " logging %s; the watcher of the server's sheathe byte at %#x hooks"
+             " %#x and the animation reconcile at %#x hooks %#x for the fallback,"
+             " and the forced-state sites are hooked at their call minus 8: all of"
+             " them jump to a landing that resumes at the site's mov of this into"
+             " ecx just before the client's own call to the setter at %#x;"
+             " the manual toggle is %#x; %s",
+             g_mode, letters, units,
              g_verbose ? "verbose" : "quiet",
              (unsigned)ADDR_WATCHER, (unsigned)(ADDR_WATCHER_SITE - 7u),
              (unsigned)ADDR_RECONCILE, (unsigned)(ADDR_RECONCILE_SITE - 7u),
-             (unsigned)(ADDR_RECONCILE_STOW_FLAG4 - 8u),
-             (unsigned)(ADDR_RECONCILE_STOW_10 - 8u),
-             (unsigned)(ADDR_RECONCILE_STOW_10_R - 8u),
              (unsigned)ADDR_SET_SHEATHE_STATE, (unsigned)ADDR_TOGGLE_SHEATHE,
              note);
     LogMsg(msg);
+    /* the forced-state sites in lines of their own: ten addresses do not belong
+     * in one sentence, and a hook address that is the site's first push is only
+     * useful against a disassembler once it is next to the site it stands on */
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
+        snprintf(msg, sizeof msg,
+                 "installed: the forced-state site %s at %#x is hooked at %#x, the"
+                 " site's first of the three pushes the setter call takes",
+                 g_forced_letter[k], (unsigned)g_forced_call[k],
+                 (unsigned)(g_forced_call[k] - 8u));
+        LogMsg(msg);
+    }
 }
 
 DWORD Load(void)
@@ -2677,9 +3045,11 @@ DWORD Load(void)
             && !CheckSite(ADDR_RECONCILE_SITE - 7u, ADDR_RECONCILE_SITE,
                           k_reconcile_call, "the reconcile's fallback")))
         return 1;
-    for (k = 0u; g_want_stow && k < STOW_SITES; k++) {
-        if (!CheckSite(g_stow_call[k] - 8u, g_stow_call[k], k_stow_call,
-                       g_stow_short[k]))
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
+        if (!CheckSite(g_forced_call[k] - 8u, g_forced_call[k], ForcedPin(k),
+                       g_forced_short[k]))
             return 1;
     }
 
@@ -2702,13 +3072,15 @@ DWORD Load(void)
             return 1;
         }
     }
-    for (k = 0u; g_want_stow && k < STOW_SITES; k++) {
-        if (!PatchHook(g_stow_call[k] - 8u, g_stow_call[k], k_stow_call,
-                       g_stow_short[k])) {
+    for (k = 0u; k < FORCED_SITES; k++) {
+        if (!g_want_forced[k])
+            continue;
+        if (!PatchHook(g_forced_call[k] - 8u, g_forced_call[k], ForcedPin(k),
+                       g_forced_short[k])) {
             snprintf(msg, sizeof msg,
-                     "the forced stow hook at %#x did not install: refusing to run"
-                     " half-patched",
-                     (unsigned)(g_stow_call[k] - 8u));
+                     "the forced-state hook for the site at %#x did not install:"
+                     " refusing to run half-patched",
+                     (unsigned)(g_forced_call[k] - 8u));
             LogMsg(msg);
             return 1;
         }

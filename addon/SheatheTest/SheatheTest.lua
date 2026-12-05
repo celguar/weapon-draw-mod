@@ -64,18 +64,26 @@ end
 -- ---- what the DLL writes in sheatheStats --------------------------------------------------
 --
 -- One padded line of name=value; pairs, rewritten at every poll:
---   mode=a;hooks=wc;anim=1;units=player kinds, any class, no cap, both
---   directions, any health;visits=17;refused=0,0,0,0,0;different=9;flags=1,1;
---   lua=1;page=31c0000;controls=1
--- mode is the rung, hooks which site installed (w the watcher, c the reconcile's
--- fallback), anim whether the flag is allowed to change now, units the whole
--- selection the gates are using, including which directions of the change are
--- let through and whether a unit at or below 0 health is skipped, visits how many
--- times a landing ran, refused how many of those the kind gate, the class list,
--- the unit cap, the direction gate and the dead-unit gate each said no to in that
--- order, different
--- how many distinct units were given the animation, flags the instant the two
--- sites last handed the setter (0 animates, 1 the stock at-once change), lua
+--   mode=a;hooks=wct1t2t3t4t5o1o2o3o4o5;anim=1;units=player kinds, any class, no
+--   cap, both directions, any health;visits=17;refused=0,0,0,0,0;different=9;
+--   flags=t1t4;lua=1;page=31c0000;controls=1
+-- mode is the rung, hooks which sites installed as their letters -- w the watcher
+-- of the server's sheathe byte, c the animation reconcile's fallback, t1..t5 the
+-- reconcile's five forced-state sites, which the requested animation's weapon
+-- flags drive, and o1..o5 the five the client's play makes, an attack start, an
+-- attacker-state message and three spell places; the install line names each
+-- letter again beside the site's address, so a log and this line agree. anim
+-- whether the flag is allowed to change now, units the whole selection the gates
+-- are using, including which directions of the change are let through and
+-- whether a unit at or below 0 health is skipped, visits how many times a
+-- landing ran, refused how many of those the kind gate, the class list, the
+-- unit cap, the direction gate and the dead-unit gate each said no to in that
+-- order, different how many distinct units were given the animation, flags the
+-- sites whose resumed calls were last handed the animation rather than the
+-- stock at-once change, in the same letters, and a dash when none of them was:
+-- a site that has not been visited since the install is still at the stock 1, so
+-- it is not in the list, which is what makes this figure answer "what is
+-- animated right now" rather than "what was decided at some point". lua
 -- whether the client's Lua was up when the CVars were registered, page the
 -- landing page the install named, and controls 1 when the mod registered its
 -- controls and 0 when the mode file's q asked for none, which is the figure that
@@ -126,7 +134,8 @@ local function StatsSay()
 	-- one line each in the chat frame, so the readout is in three
 	Say("mode " .. G(v, "mode") .. ", hooks " .. G(v, "hooks") .. ", anim " .. G(v, "anim") .. ", units " .. G(v, "units") .. ".");
 	Say("landings ran " .. G(v, "visits") .. ", refused kind/class/cap/direction/dead " .. G(v, "refused") .. ", different units " .. G(v, "different") .. ".");
-	Say("instant the sites gave " .. G(v, "flags") .. ", controls " .. G(v, "controls") .. " (1 is the in-game controls exist, 0 the mode file asked for none).");
+	Say("the sites whose resumed calls were last handed the animation, in the same letters as hooks, are " .. G(v, "flags") .. " (a dash is none, and a site never visited since the install is not in the list).");
+	Say("controls " .. G(v, "controls") .. " (1 is the in-game controls exist, 0 the mode file asked for none).");
 end
 
 -- ---- the two controls ----------------------------------------------------------------------

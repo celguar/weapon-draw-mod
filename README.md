@@ -59,19 +59,78 @@ The toggle is `0x5eb480`, and its four call sites (`0x5eb65b`, `0x5eb673`,
 gates are the active player and `IsClientControlled` at `0x5fa5f0`, so that
 path is closed to every other unit by construction.
 
-## The two hooks
+## The twelve sites
 
-Both are setter calls for units the client has already decided are not the one
-you control, and both pass `instant 1`:
+All twelve are calls of `SetSheatheState 0x611cf0(state, instant, send)`, and all
+twelve pass `instant 1`, which is why the stock client puts the weapons away or
+out at once. Two are reached on a register that carries the state, ten bake it as
+an immediate; two of those ten keep their unit in `edi` rather than `esi`:
 
 | site | inside | what reaches it |
 | --- | --- | --- |
 | `0x604ca7` | `0x604c70`, the watcher of the descriptor's byte `+0x278` | a remote player's weapon change: `call 0x468460` (GUID, mask 8) → `mov edx, [eax+0x110]` → `movzx ecx, byte [edx+0x278]` → `push 0 / push 1 / push ecx / mov ecx, eax / call 0x611cf0`. There is no player gate here at all, which is why this is what a remote player's change reaches |
 | `0x5fe16e` | `0x5fdf80`, the animation reconcile | the code says why it is remote-only: at `0x5fe147` `mov ecx, esi` / `call 0x5fa6d0` (`IsActivePlayerUnit`) / `test al, al` / `jne 0x5fe173` skips the active player; then `mov ecx, [esi+0x110]` / `movzx eax, byte [ecx+0x278]` / `cmp [esi+0xd40], eax` / `je`, then `push 1 / push 1 / push eax / mov ecx, esi / call 0x611cf0` |
 
-Each hook covers the five bytes of the site's three argument pushes, leaves the
-site's two-byte `mov ecx,<this>` and its own `E8` alone, and hands that call
-back with only `instant` changed:
+The ten others are one letter's group each, `t1`…`t5` inside the reconcile and
+`o1`…`o5` in the places the client's own play makes a setter call. Their state is
+an immediate, so the change cannot be picked off a register and the hook has to
+stand on the site's first push instead of its last:
+
+| letter | call | hook → resume | state | what reaches it |
+| --- | --- | --- | --- | --- |
+| `t1` | `0x5fdfb9` | `0x5fdfb1` → `0x5fdfb7` | `push 0` | `test byte ptr [ebx+8], 4` on the AnimationData row `ebx = [[0xc0e070] + edi*4]` |
+| `t2` | `0x5fe073` | `0x5fe06b` → `0x5fe071` | `push 0` | after `call 0x5fe180`, `test byte ptr [ebx+8], 0x10` |
+| `t3` | `0x5fe118` | `0x5fe110` → `0x5fe116` | `push 0` | `test al, 0x10` over `mov eax, [ebx+8]`, the other animation states |
+| `t4` | `0x5fe0f9` | `0x5fe0f1` → `0x5fe0f7` | `push 1` | flag `0x4` and `lea ecx, [esi+0xc48] / call 0x47bf60 / or eax, edx` — an attack target |
+| `t5` | `0x5fe13b` | `0x5fe133` → `0x5fe139` | `push 1` | `test al, 0x20` then `call 0x60ecb0` — the other weapon-flag draw |
+| `o1` | `0x5ecd80` | `0x5ecd78` → `0x5ecd7e` | `push 1` | the melee attack start: the swing is armed and the attacker's state is set |
+| `o2` | `0x62583a` | `0x625832` → `0x625838` | `push 1` | the attacker-state message a remote unit's play answers |
+| `o3` | `0x6e5930` | `0x6e5928` → `0x6e592e` | `push 2` | a ranged spell cast by the unit itself |
+| `o4` | `0x6e78f3` | `0x6e78eb` → `0x6e78f1` | `push 2` | the spell start reached from another caster's message — its caster is `edi` |
+| `o5` | `0x60f34c` | `0x60f344` → `0x60f34a` | `push 2` | the ranged cast visual kit, also with the caster in `edi` |
+
+`notes.md` §11 is the stow half of that table and §12 the draw half: the three
+`t` sites that bake `push 0` are the away direction the server's byte never
+brings, and the seven that bake `push 1` or `push 2` are the drawing direction the
+server's byte brings only for the unit on screen.
+
+The register-form sites, both five-byte hooks:
+
+```
+0x604ca0  6a 00      push 0     send     <- the hook's 5 bytes are these
+0x604ca2  6a 01      push 1     instant    three pushes; pinned at install,
+0x604ca4  51         push ecx   state      all seven bytes plus the call
+0x604ca5  8b c8      mov ecx, eax   this  <- the landing's resume: untouched
+0x604ca7  e8 <rel32> call 0x611cf0          <- untouched, the client's own
+
+0x5fe167  6a 01      push 1     send     <- the hook
+0x5fe169  6a 01      push 1     instant
+0x5fe16b  50         push eax   state
+0x5fe16c  8b ce      mov ecx, esi  this  <- resume
+0x5fe16e  e8 <rel32> call 0x611cf0         <- untouched
+```
+
+The ten immediate-form sites share this shape, and their pushes are **six** bytes
+because the third one carries an immediate, so the hook starts on the site's first
+push and covers the third push's opcode instead:
+
+```
+0x5fe0f1  6a 01      push 1     send     <- the hook's 5 bytes: 6a 01 6a 01 6a
+0x5fe0f3  6a 01      push 1     instant
+0x5fe0f5  6a 01      push 1     state    <- its opcode is the fifth byte, its
+0x5fe0f6  01             <.     immediate stays and is what the landing
+0x5fe0f7  8b ce      mov ecx, esi  this    re-pushes; no walk reaches it as a
+0x5fe0f9  e8 <rel32> call 0x611cf0         <- start, so it is never fetched
+```
+
+The two register-form sites and the ten immediate-form ones follow the same rule,
+which is what lets one landing shape serve all twelve: `this` is the register the
+site moves into `ecx` two bytes later — `eax` for the watcher, `esi` for the
+reconcile and its eight sites, `edi` for the two spell sites reached from
+another caster's message — and the state is the register the site pushes last or
+the immediate it pushes, which the landing re-pushes from its own copy of the
+site's pin rather than from the hole the hook left. So the landing reads both from
+registers and from its table, never from `esp`.
 
 ```
 0x604ca0  6a 00      push 0     send     <- the hook's 5 bytes are these
@@ -144,7 +203,9 @@ version 5.0"`) and a 32-bit DLL already carries the subsystem the client loads.
 the build it was written for:
 
 1. the nine-byte prologue of each hooked function, and the seven pinned bytes of
-   each call window, must match;
+   each register-form call window or the eight pinned bytes of each immediate-form
+   one, must match — a site whose window does not match is skipped by name, and
+   the other sites still install;
 2. the byte at each site must be `e8`, and its `rel32` must resolve to the
    setter at `0x611cf0` — a pinned window whose call lands elsewhere is a
    different function that happens to look alike;
@@ -176,14 +237,21 @@ the build it was written for:
 
 After the rung, in any order:
 
-- `w`, `c` and `t` say which site installs (the watcher, the reconcile's
-  fallback, the reconcile's three forced stows; with none of the letters, all
-  of them). `t` matters on its own because the stows are the only sites that
-  carry the away direction — see `notes.md` §11;
+- `w`, `c`, `t` and `o` say which sites install (the watcher, the reconcile's
+  fallback, the reconcile's five forced-state sites, and the five the client's
+  play makes — an attack start, an attacker-state message and three spell places;
+  with none of the letters, all of them). Each of the ten forced-state sites is
+  one letter's group, and they are named individually elsewhere as `t1`…`t5` and
+  `o1`…`o5` — see *The twelve sites* below for what each one is. `t` and `o`
+  matter on their own because they are the sites that carry the directions the
+  server byte never reaches: three of the `t` sites are the away direction driven
+  by the requested animation's weapon flags, and the other seven carry the
+  drawing direction, driven by an attack or a spell — see `notes.md` §12;
 - the direction the flag may change: nothing means both; `d` means only the
-  weapon-drawing changes (state 1 ranged and state 2), `z` means only the
-  stowing ones (state 0). These are filters only: a direction whose every call
-  site is unhooked still never animates, which is what `t` is for;
+  weapon-drawing changes (state 1 melee and state 2 ranged), `z` means only the
+  stowing ones (state 0). These are filters over the sites that were hooked: a
+  direction whose every call site is unhooked still never animates, which is
+  what `t` and `o` are for;
 - the units the flag may change: nothing means player units the client does not
   control, which is the shipping set; `p` means every kind either site reaches
   (players, pets, creatures, totems); `k` means only the units whose player bit
@@ -209,15 +277,15 @@ After the rung, in any order:
 
 So `a` animates every site for player units in both directions, `aw` only the
 watcher — which is a draw-only run, because the watcher is the server's byte
-change and that only ever draws —, `at` the three stows alone, `atz` the stows
-and nothing but the stowing direction, `akv` only the creatures with per-change
-lines, and `ac#1,8,11x40` the reconcile for warriors, mages and druids, forty
-units at most. The selection a run is using is named in both the mode line and
-the install line — sites, kinds, direction, the alive gate, class ids and cap —
-so a report says which units the run was even allowed to touch. A letter that is
-not one of these is an error, and the log names it with the whole order it
-expects: rung, then `w`, `c`, `t`, then `p`, `k`, `v`, `q`, `d`, `z`, `h`,
-then `#ids` and `x<n>`.
+change and that only ever draws —, `at` the reconcile's forced sites alone,
+`ao` only the ones the client's play makes, `atv` the forced sites with a line
+per change, and `ac#1,8,11x40` the reconcile for warriors, mages and druids,
+forty units at most. The selection a run is using is named in both the mode line
+and the install line — sites, kinds, direction, the alive gate, class ids and
+cap — so a report says which units the run was even allowed to touch. A letter
+that is not one of these is an error, and the log names it with the whole order
+it expects: rung, then `w`, `c`, `t`, `o`, then `p`, `k`, `v`, `q`, `d`, `z`,
+`h`, then `#ids` and `x<n>`.
 
 The ladder is three rungs deep on purpose: `n` says whether the pins are true of
 this client at all, `s` says whether the store, the landing and the run-back
@@ -226,23 +294,27 @@ flag changes.
 
 ## Logging (`sheathe-mod.log.txt`, next to the `.dll`)
 
-One install line names the rung, all five hook sites (the watcher, the
-reconcile's fallback and the three forced stows at their real addresses), the
-setter, the toggle and the logging level: that is the line a clean run writes.
+One install line names the rung, the two register-form hook sites (the watcher and
+the reconcile's fallback at their real addresses) and the twelve-site selection as
+its letters; the ten forced-state sites then get one line each, because ten
+addresses in one sentence do not read against a disassembler, and each of those
+lines names the site's letter, its own address and the address its hook sits on —
+which for these sites is the site's first push, eight bytes before its call.
 Refusals (pinned bytes that do not match, the `E8` that resolves elsewhere, a
 landing store that did not land, `VirtualAlloc` or `VirtualProtect` refusing)
 are on every level, and each one names the site by address rather than by a
-letter, because five sites no longer fit in a `w`/`c`. With `v`, the per-change
+letter, because twelve sites no longer fit in a `w`/`c`. With `v`, the per-change
 lines name the site, the unit and the state the landing really was handed, so a
 change can be matched against a crash report, and "the landing runs
 but the animation does not" separates from "the landing never runs". `LogTally`
-prints the visit count, the last visit's site as an address, the flag each of
-the five resumed calls got, and what the unit gates decided — how many units
-were refused by the kind gate, by the class list, by the cap, because the change
-was the other direction and because the unit was at or below 0 health, plus how
-many different units were given the animation — at the end of the install and
-every 256 times a landing ran afterwards, so a long run can be read from its
-tail. The same counts are the stats line's `refused=` and `flags=`.
+prints the visit count, the last visit's site as an address, the letters of the
+sites whose resumed calls were last handed the animation rather than the stock
+at-once change, and what the unit gates decided — how many units were refused by
+the kind gate, by the class list, by the cap, because the change was the other
+direction and because the unit was at or below 0 health, plus how many different
+units were given the animation — at the end of the install and every 256 times a
+landing ran afterwards, so a long run can be read from its tail. The same
+counts are the stats line's `refused=`, and its `flags=` is the same letters.
 `TrimLogFile` cuts the file to its newest 64 KB once it passes 512 KB, on a line
 boundary, so the previous launch's install line is still there to compare a new
 run against.
@@ -302,8 +374,8 @@ ecx/edx-plus-stack, and the shipped image's calls read back as the client wants:
 | --- | --- | --- |
 | `sheatheLoaded` | read by the addon | `1`: its only purpose is to exist, so the addon's probe can tell "the mod is loaded and its channel registered" from "the mod is not there" |
 | `sheatheAnim` | read by the mod | `1` or `0`: whether the flag may change this run. The rung's only live part — a run that is installed can still be told to keep the stock at-once change, from in game |
-| `sheatheUnits` | read by the mod | the mode file's own grammar, minus the rung and the sites: `p`, `k`, `v`, `q`, `d`, `z`, `h`, `#1,8,11`, `x40` (see `notes.md` §11 for what the direction and the alive gate are for). Site letters are not accepted here — which sites get hooked is a choice the install already made. Empty means "back to what the mode file asked for", which the mod keeps as a snapshot |
-| `sheatheStats` | written by the mod | the run's whole state, one padded line: `mode=;hooks=;anim=;units=;visits=;refused=;different=;flags=;lua=;page=;controls=`. `hooks=` is three characters over `w`,`c`,`t` with `-` for a site that was not hooked; `refused=` is kind,class,cap,direction,dead; `flags=` is the watcher, the fallback and the three forced stows |
+| `sheatheUnits` | read by the mod | the mode file's own grammar, minus the rung and the sites: `p`, `k`, `v`, `q`, `d`, `z`, `h`, `#1,8,11`, `x40` (see `notes.md` §11 for what the direction and the alive gate are for, and §12 for the draw sites). Site letters are not accepted here — which sites get hooked is a choice the install already made. Empty means "back to what the mode file asked for", which the mod keeps as a snapshot |
+| `sheatheStats` | written by the mod | the run's whole state, one padded line: `mode=;hooks=;anim=;units=;visits=;refused=;different=;flags=;lua=;page=;controls=`. `hooks=` is the letters of the sites that installed, `w`, `c`, `t1`…`t5` and `o1`…`o5` concatenated, and `-` when none was; `refused=` is kind,class,cap,direction,dead; `flags=` is the same letters, only for the sites whose resumed call was last handed the animation rather than the stock at-once change, `-` when none |
 | `sheatheNote` | written by the mod | one line at a time, `<number> <text>`: the number only moves when there is something new to say, so the addon can tell a new note from the same one |
 
 The two written channels are filled **inside the client's own string**, in place,
@@ -328,56 +400,59 @@ answers in milliseconds and a lone stand answers never, which is the same fact t
 log's "the landings ran N times" line carries.
 
 Two kinds of letter cannot come from this channel: `q`, "no in-game controls
-at all", and the site letters `w`, `c` and `t`. The in-game control is carried by
-the client CVar calls themselves, so a `q` that arrived through it would switch
+at all", and the site letters `w`, `c`, `t` and `o`. The in-game control is carried
+by the client CVar calls themselves, so a `q` that arrived through it would switch
 off the thing that carries it and leave the run with no way back; and which sites
 get hooked is a decision the install already made — the hooks are written once, at
 load, and the channel is read at the next sheathe change, so a letter that arrived
 there could not unhook anything anyway. Either kind in `sheatheUnits` is logged as
 "the letter … is not a rung or a site or a unit or a direction or a condition" and
-the selection is left alone, so the only way to ask for hooks-only or for stow
-sites only is to put the letters in `sheathe-mod.mode` before the run starts —
-which is also why the stats line's `controls=` figure and its `hooks=` letters are
-the ones that name what a run actually had.
+the selection is left alone, so the only way to ask for hooks-only or for one
+machinery's forced-state sites only is to put the letters in `sheathe-mod.mode`
+before the run starts — which is also why the stats line's `controls=` figure and
+its `hooks=` letters are the ones that name what a run actually had.
 
 ## What this machine produces
 
 Both build paths were run and both images verified:
 
 ```
-build\Release\sheathe.dll  154112 bytes  imagebase 0x10000000  machine 0x14c
-out\sheathe.dll            153088 bytes  imagebase 0x14000000  machine 0x14c
-   export Load at RVA 0x2120 / 0x2110 (ordinal 1)   imports: kernel32.dll only
+build\Release\sheathe.dll  156672 bytes  imagebase 0x10000000  machine 0x14c
+out\sheathe.dll            155648 bytes  imagebase 0x14000000  machine 0x14c
+   export Load at RVA 0x2110 / 0x20b0 (ordinal 1)   imports: kernel32.dll only
    k_landing_watcher   38 bytes in .rdata, tail c3
    k_landing_reconcile 38 bytes in .rdata, tail c3
-   k_landing_stow      43 bytes in .rdata, tail c3, laid out three times in the
-                                            landing page at 128, 192 and 256
+   k_landing_forced    43 bytes in .rdata, tail c3, laid out ten times in the
+                                            landing page at 128 + 64*k, 128..704,
+                                            with the predicate stub at 768
    k_stub_active       11 bytes in .rdata, tail e9 to the client's IsActivePlayerUnit
-   esp walk, all three landings: pushal pushfd mov mov mov call popfd popal
+   esp walk, all three tables: pushal pushfd mov mov mov call popfd popal
                                             push push push push ret, -16 after
                                             the last ret
-   DetourWatcher / DetourReconcile / DetourStowFlag4 / DetourStowFlag10 /
-     DetourStowFlag10Other epilogues: plain c3 ret, no frame read at or past
-     [ebp+8] in any body
+   DetourWatcher / DetourReconcile / DetourForced0 … DetourForced9 epilogues:
+     plain c3 ret, no stack-slot read at or past [ebp+8] in any body
    pins: k_watcher_prologue k_watcher_call k_reconcile_prologue k_reconcile_call
-     k_stow_call (8 bytes), each present in exactly one section
+     k_stow_call k_draw_melee_call k_draw_ranged_call k_draw_ranged_edi_call,
+     each 8 bytes and each present in exactly one section
 ```
 
-The landings are 38 bytes for the two register-form sites and 43 for the one
-the three stows share, and `verify_dll.py` re-derives their stack balance from
+The landings are 38 bytes for the two register-form sites and 43 for the one table
+the ten forced sites share, and `verify_dll.py` re-derives their stack balance from
 the linked image rather than from the comment: the landing is entered with the
 caller's own `esp = S` (the site's own pushes have not happened yet),
 `pushad`/`pushfd` take it to `S-36`, the zero-argument callee returns it there,
 `popfd`/`popad` close the window at `S`, the three arguments go back at `S-12`,
 the resume address at `S-16`, and `ret` returns to the site's own next
 instruction with `esp = S-12` — so the client's own `E8` then pushes its return
-address at `S-16`, exactly where the stock code would have put it. The stow
+address at `S-16`, exactly where the stock code would have put it. The forced
 landing is 5 bytes longer because its state is an immediate the site baked
 (`mov dword ptr [state], imm32` where the other two push a register) and because
 it re-pushes the site's own two `push 1` immediates rather than leaving them in a
-register. The detours take no arguments for the same reason: with no stack
-parameters there is nothing to clean, so the epilogue can only be a plain `ret`
-and no `add esp,N` in the landing can disagree with the compiler's choice.
+register, and it carries one more slot than the other two, the modrm of the unit
+store, because two of the ten sites keep their unit in `edi`. The detours take no
+arguments for the same reason: with no stack parameters there is nothing to clean,
+so the epilogue can only be a plain `ret` and no `add esp,N` in the landing can
+disagree with the compiler's choice.
 
 ## Install
 
@@ -399,7 +474,7 @@ file is the whole setting and the log is the whole readout.
 A run worth reporting names the mode file it used, because the letters decide what
 the run was even allowed to do:
 
-- `aq` — both sites, the flag allowed to change, and **no in-game controls at all
+- `aq` — every site, the flag allowed to change, and **no in-game controls at all
   (zero client CVar calls)**. This is the run that answers whether the channel is
   involved: `aq` animates and `a` crashes names the channel, `aq` crashes names
   the hooks;
@@ -409,10 +484,15 @@ the run was even allowed to do:
   watcher or the reconcile's fallback. `aw` is also the draw-only run: the watcher
   is the server's byte change, and that only ever draws, so a run that animates
   with `aw` has never had a stow site hooked;
-- `at` — the three forced stows only, which is the run that answers whether the
-  away direction is the one that animates on its own. `atz` asks for stow sites
-  and the stowing direction together, and `ad` asks for every hooked site but
-  only the drawing changes;
+- `at` and `ao` — one machinery's five forced sites only, which are the runs that
+  answer which of the two gets the animation on its own: `at` is the reconcile's,
+  three of them the away direction driven by the animation's weapon flags and
+  two of them the drawing one, and `ao` is the five the play makes, all of them
+  the drawing one. `at` is also the run that decides whether the away direction
+  animates at all, since the server's byte never brings it; `atz` asks for the
+  reconcile's forced sites and nothing but the stowing direction, and `ad` asks
+  for every hooked site but only the drawing changes, so on `ac` it draws and
+  never stows;
 - `f` and `s` — the rungs below animation: pins only, and store plus run-back with
   the behavior untouched.
 
@@ -425,7 +505,7 @@ for none and the addon's controls did nothing.
 
 Three `WoW.exe` copies on this machine carry the banner `Build 5875 (Sep 19 2006
 20:32:39)` and were checked with `probe_hooksite.py`, which exits 0 for all three
-and ends with `clients 3  distinct pinned windows 14 of 14`:
+and ends with `clients 3  distinct pinned windows 21 of 21`:
 
 ```
 I:\code\wow\turtle\1_17_2\tools\SetupScript\Patch_1.17.0\WoW.exe
@@ -439,30 +519,43 @@ G:\Games\twmoa_1181\WoW.exe
 
 For all three, every pinned window matched: the nine-byte prologues of `0x604c70`,
 `0x5fdf80` and the setter, the seven-byte call windows at `0x604ca0` and
-`0x5fe167`, the eight-byte ones at the three forced stows `0x5fdfb1`, `0x5fe06b`
-and `0x5fe110`, and each of the five sites' `E8` resolving to the setter at
-`0x611cf0`. Capstone proves that the hook address, the resume address and the
-call address are instruction starts in both functions, so the five-byte
-overwrite cannot begin in the middle of an instruction, and the walk from
-`0x5fdf80` over `0x230` bytes contains `0x5fe167 0x5fe16c 0x5fe16e`,
-`0x5fdfb1 0x5fdfb7 0x5fdfb9`, `0x5fe06b 0x5fe071 0x5fe073` and
-`0x5fe110 0x5fe116 0x5fe118` in all three copies. The stows need a wider window
-because their third argument is an immediate: their three pushes are six bytes,
-not five, so the `E9` stands on the site's first push and covers `6a 01 6a 01 6a`
-— the byte the third push's immediate leaves behind is never an instruction
-start, which is what the walk says, and the resume is the site's own `mov ecx,
-esi` two bytes before the call.
+`0x5fe167`, and the eight-byte ones at all ten forced-state sites — `0x5fdfb1`,
+`0x5fe06b` and `0x5fe110` for the three that bake `push 0`, `0x5fe0f1` and
+`0x5fe133` for the two that bake `push 1`, `0x5ecd78` and `0x625832` for the two
+the play reaches with `push 1`, and `0x6e5928`, `0x6e78eb` and `0x60f344` for the
+three that bake `push 2`. The last two of those windows end in `8b cf`, the
+`mov ecx, edi` the two spell sites reached from another caster's message use, and
+each of the twelve sites' `E8` resolves to the setter at `0x611cf0`. Capstone
+proves that the hook address, the resume address and the call address are
+instruction starts in every one of the eight functions, so the five-byte
+overwrite cannot begin in the middle of an instruction: in the reconcile the walk
+from `0x5fdf80` over `0x230` bytes contains
+`0x5fe167 0x5fe16c 0x5fe16e`, `0x5fdfb1 0x5fdfb7 0x5fdfb9`,
+`0x5fe06b 0x5fe071 0x5fe073`, `0x5fe110 0x5fe116 0x5fe118`,
+`0x5fe0f1 0x5fe0f7 0x5fe0f9` and `0x5fe133 0x5fe139 0x5fe13b`; the five play
+sites are walked from the `ret` that ends the function before them, since a `ret`
+is an instruction end both the loader and the processor agree on, starting at
+`0x5eccce`, `0x625518`, `0x6e5784`, `0x6e748a` and `0x60ecf6` — the byte after the
+`ret` at `0x5ecccd`, `0x625517`, `0x6e5783`, `0x6e7489` and `0x60ecf5`.
+
+The ten immediate-form sites need the wider window because their third argument
+is an immediate: their three pushes are six bytes, not five, so the `E9` stands on
+the site's first push and covers `6a 01 6a 01 6a` — the byte the third push's
+immediate leaves behind is never an instruction start, which is what the walk
+says, and the resume is the site's own `mov ecx,<this>` two bytes before its call.
 
 `.text` compared byte by byte: the 1.17.1 copy differs from the 1.17.0 copy in
 **one run of one byte**, at `0x5b2122` (`9e` against `bc`). The `G:\Games\twmoa_1181`
 copy — the one the mod was actually installed on — differs in **68 runs, 305 bytes
 altogether**, and those are other mods' work: `E9` jumps into other mods' code,
 `90` padding, and `CC`-filled slots that have been filled in. What matters is that
-none of them touches the window that decides sheathing: the whole span
-`0x5fa6d0..0x611d6c`, which covers `IsActivePlayerUnit`, all five hook sites and
-the setter and its refusal gates, is byte-identical to the 1.17.0 copy, so this
-mod's five bytes at each of the five sites are the only ones anyone has taken at
-those calls.
+none of them falls inside any function the mod reads: the probe sweeps the whole
+span `0x5fa6d0..0x611d6c`, which covers `IsActivePlayerUnit`, the two register-form
+hook sites and the setter with its refusal gates, and it sweeps the five functions
+the play sites sit in — from `0x5eccce` over `0x140` bytes, `0x625518` over `0x400`,
+`0x6e5784` over `0x300`, `0x6e748a` over `0x500` and `0x60ecf6` over `0x700` — and
+no difference is inside any of them. So this mod's five bytes at each of the twelve
+sites are the only ones anyone has taken at those calls.
 
 ## Honest limits
 
@@ -473,19 +566,20 @@ those calls.
   bytes at the hook sites, not on file size or hash, so a stock copy whose sites
   match installs; one whose sites do not refuses and says which window
   disagreed.
-- The current image, with the three stow sites, has not been watched in game yet.
-  What has been watched is the image one step before it — the one that already
-  carried the `__fastcall` CVar fix and hooked only the watcher and the
-  reconcile's fallback — and the user watched it work: `aq` and `av` animated
-  **and played the sheathe sound** for the players the client does not control,
-  with no crash report, and `aw` did not animate at all, which is the same fact
-  the direction now explains (see below). The two crashes an earlier image
-  reported are diagnosed and fixed in this source: the landing's unfilled return
-  slot (`notes.md` §7) and the CVar helpers' calling convention, whose fault was
-  at `0x64b3fd` reading `0x00000000` (§10). Nothing about the stow sites has been
-  watched, so `at` and `atz` are the runs that decide whether the away direction
-  animates, and a crash report after one of them names the stow hooks rather than
-  the channel.
+- The current image, with all twelve sites, has not been watched in game yet. What
+  has been watched is the image one step before it, the one that carried the
+  `__fastcall` CVar fix and hooked the watcher, the reconcile's fallback and the
+  three forced stows: the user watched it animate **and play the sheathe sound**
+  for the units the client does not control, in both directions — the away one
+  through the stows — and `aw` alone animated nothing, and reported that a unit
+  it was told to attack drew its weapon at once with no animation, which is the
+  report §12 reads. The two crashes an earlier image reported are diagnosed and
+  fixed in this source: the landing's unfilled return slot (`notes.md` §7) and
+  the CVar helpers' calling convention, whose fault was at `0x64b3fd` reading
+  `0x00000000` (§10). Nothing about the seven drawing sites has been watched, so
+  `ao` and `a` are the runs that decide whether an attack or a spell animates the
+  draw, and a crash report after one of them names the play hooks rather than the
+  channel or the stows.
 - The direction is a property of the call site, not of the flag: a change is
   animated only where a hooked setter call hands it `instant 0`, and the setter
   has several call sites. `d` and `z` are filters over what is already hooked and

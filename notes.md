@@ -1,4 +1,4 @@
-# notes — how the two hook sites were found, and what was ruled out
+# notes — how the hook sites were found, and what was ruled out
 
 Everything here is cited to a file on this machine. The three references are:
 
@@ -695,3 +695,171 @@ keeping rather than hiding.
 Nothing about the stow sites has been watched in game yet, so `at`, `atz` and
 `ad` are the runs that decide whether the away direction animates and sounds,
 and `h` is the run that decides whether the dead-npc over-trigger goes away.
+
+## 12. The drawing direction, and the seven sites that make it reachable
+
+### What the client showed once the stows were in
+
+The stow half worked: the image with `t` installed animated and sounded the
+**away** direction for the units the client does not control, and the same run
+told through the addon's window did the same. The drawing direction did not
+follow. The user's words for it, from the first in-game watch of that image:
+
+```
+"draw" / d     doesn't change anything
+"stow" / z     actually disabled the weapon going back to its sheath
+```
+
+so the two direction letters were behaving as one another's opposite. Two
+answers came out of the same watch, and they are different bugs:
+
+- the direction letters were inverted **in the gate**, not in the log;
+- a remote unit that is **told to attack** runs and draws at once, with no
+  animation, in a run that animates everything the stow sites reach — which
+  says the drawing change was reaching a site that was never hooked, the same
+  shape of answer §11 reached for the away direction one letter earlier.
+
+### The direction gate, and what was wrong with it
+
+`WHEN_STOW 1u` and `WHEN_DRAW 2u` are **mask values**, not bit indexes: the
+default mask is `WHEN_STOW | WHEN_DRAW`, `3u`, and the letters clear one bit
+(`g_when_mask &= ~WHEN_DRAW`). `WhenOk` was written as though they were
+indexes —
+
+```c
+if (state == 0u) return (g_when_mask >> WHEN_STOW) & 1u;
+return (g_when_mask >> WHEN_DRAW) & 1u;
+```
+
+— and `3u >> 2u` is `0`, so the drawing direction was refused in every run
+whatever the letters said, while `3u >> 1u` is `1` and the stowing direction
+answered for the mask's other bit. That is the inversion the user saw: `d`,
+which clears the drawing bit, still left the stowing test answering `1`, and
+`z`, which clears the stowing bit, took the drawing test down to `0`. The fix
+tests the bit itself:
+
+```c
+if (state == 0u) return (g_when_mask & WHEN_STOW) != 0u;
+return (g_when_mask & WHEN_DRAW) != 0u;
+```
+
+and the comment on those defines says what the old form used to answer, so the
+same sentence does not have to be re-derived the next time a mask is read.
+
+### The seven sites the drawing direction reaches
+
+The reconcile is not the only caller of the setter, and §11's table already
+lists two sites inside it that bake `push 1`: `0x5fe0f9` (flag `0x4` and an
+attack target, `lea ecx, [esi+0xc48] / call 0x47bf60 / or eax, edx`) and
+`0x5fe13b` (`test al, 0x20` then `call 0x60ecb0`). Those are the drawing
+direction driven by the requested animation's weapon flags. The five outside it
+are the ones a remote unit reaches when it is **told to do something**, found
+by capstone over the three real clients (`dis_draw.py`, `dis_draw2.py`,
+`dis_align2.py` in the scratch folder: every site's `E8` resolves to
+`0x611cf0` in all three):
+
+| site | state | what the code around it says |
+| --- | --- | --- |
+| `0x5ecd80` | `push 1` | the melee attack start: `test ebx, ebx / je 0x5fca80`, the swing animation is armed |
+| `0x62583a` | `push 1` | the attacker-state message: the unit is not in melee state yet |
+| `0x6e5930` | `push 2` | a spell that needs a ranged weapon, reached from the caster itself |
+| `0x6e78f3` | `push 2` | the spell start reached from **another** caster's message: `mov ecx, edi` |
+| `0x60f34c` | `push 2` | the ranged cast visual kit at stage 0 or 4: `mov ecx, edi` |
+
+That is the whole answer to the report: out of combat a remote unit's change
+comes from the server's byte and the watcher at `0x604ca0` already answers it,
+which is why the out-of-combat draw animated; a unit that is told to attack
+never touches the server's byte, it touches its own attack start, and that
+site was unhooked. So the two directions are not symmetric the way the flag
+is: the away direction had three sites and the drawing one has seven, and a
+run that animates both has to hook all twelve.
+
+`0x5fe005`, the reconcile's own ranged draw, is not in this table because its
+`call 0x5fa6d0 / test al,al` gate is the local player's and the setter's own
+refusal answers it for a remote one, and it is the one site whose `E8` the
+probe does not even try to hook. `0x5ef630`, the emote site, and `0x6127fb`
+and `0x60d367`, the stand and channelling ones, are left alone for the reason
+in §11's rule: their `this` is not in the register the site pushes last, so
+they need a landing of their own shape, and nothing about the user's report
+asked for them.
+
+### The window they share
+
+Their pushes are the same six bytes as the stows' — `push 1 / push 1 / push <state>` —
+so the same rule applies: hook at `call - 8`, resume at `call - 2`, the eight-byte
+pin `6a 01 6a 01 6a <state> 8b ce`. Two of the five pins differ in one byte:
+`0x6e78f3` and `0x60f34c` move **edi** into ecx, so their window ends `8b cf`
+and their landing's unit store is `modrm 0x3d` rather than `0x35`. That is why
+the pin table is four shapes rather than ten sites and why `g_forced_this` exists
+next to it: the register the site hands `ecx` is the unit the gates must be
+handed the same unit as, and a landing that stored `esi` for those two would
+read the gates on one unit and resume the call on another. The two bytes the
+stow pins and the draw pins share, and differ in, are exactly the third
+push's immediate, which is what `g_forced_state` reads and `BuildStub`
+refuses a mismatched pairing on.
+
+### The names and the reporting that had to grow
+
+Twelve sites do not fit in a `w`/`c` or in one line, so:
+
+- the site letters are `w`, `c`, `t` (the five inside the reconcile) and `o`
+  (the five the play makes), and each forced site is addressed individually as
+  `t1`…`t5` and `o1`…`o5` in the log's install line, the stats line's
+  `hooks=` and its `flags=`;
+- the ten share **one** landing table, `k_landing_forced`, 43 bytes,
+  instantiated ten times at `STUB_PAGE_FORCED + 64*k`, with a slot for the
+  unit-register modrm that the two `edi` sites need — the earlier three-site
+  table did not have that slot, because none of the three needed a second
+  register;
+- `SiteLetters(char*, unsigned, int only_animated)` is one routine for both
+  strings, so `hooks=` and `flags=` cannot disagree about the letter a site
+  has;
+- the install line prints one line per forced site rather than twelve addresses
+  in a sentence, because the line has to be readable against a disassembler.
+
+### Verification trail, current image
+
+- `probe_hooksite.py` over the same three real clients exits 0 and ends
+  `clients 3  distinct pinned windows 21 of 21`: the two register-form
+  windows, the ten eight-byte forced windows — each pinned to its own shape,
+  including the two `8b cf` ones — and each of the twelve `E8`s resolving to
+  `0x611cf0`. The five play sites are walked from the `ret` that ends the
+  function before them rather than from a function entry, because for those
+  five the entry is not what makes the walk: a `ret` is an instruction end
+  both the loader and the processor agree on. The probe also sweeps the five
+  functions those sites sit in against the other clients, which is what says
+  no other mod has taken bytes there.
+- `verify_dll.py` grew again: `k_landing_forced` in `TABLES` with the
+  `UNIT_REG` slot, the three new pin arrays in `PIN_TABLES`, and the detour
+  list grown to `_DetourForced0`…`_DetourForced9` — which is also why the
+  whole-symbol match matters, since `DetourForced0` is a prefix of
+  `DetourForced1` is not, but `DetourStowFlag10` was a prefix of
+  `DetourStowFlag10Other` in the previous image.
+- `build\Release\sheathe.dll` 156672 bytes and `out\sheathe.dll` 155648 bytes,
+  both `machine 0x14c`, export `Load` ordinal 1, three landings of
+  38/38/43 bytes with `esp` walking to `-16` after the last `ret`, and the
+  `k_stub_active` tail `jmp`.
+
+### What has not been watched yet
+
+The `o` sites have never been seen in game: the run that answers whether an
+attack-start draw animates and sounds for a remote unit is `ao`, and the run
+that asks for both machineries and both directions is `a` or `awcto`. The
+log's `flags=` letters, not the install line, are what say which of the twelve
+were last handed the animation, so a run that installed twelve sites and
+animated only the stows is visible as `flags=t1,t2,t3` rather than as a
+silent install line.
+
+### What was put into the client for the run that decides this
+
+The client folder's `sheathe.dll` was still the stow-only image, 153088 bytes
+`9186476597b2`, so it was kept as `sheathe-prev-image.dll` in the scratch folder
+and replaced with `out\sheathe.dll`, 155648 bytes `5578bfd9930e` — the image
+whose `Load` returns 0 only if all twelve sites pass their pins. The client's
+copy of the addon was the 29663-byte revision that still prints the two-number
+`flags=` figure; the trio in `addon\SheatheTest\` (196 / 30517 / 1055 bytes)
+replaced it, which is what makes `/sheathe probe` answer with the site letters.
+The folder's mode file was rewritten from `awctv` to `awctov`, all twelve sites
+with a line per change, and `dlls.txt` still names `sheathe.dll` beside
+`ShadowMaps.dll`. So the next run's log line says whether the twelve installed,
+and its `flags=` letters say which of them a remote unit's attack reached.

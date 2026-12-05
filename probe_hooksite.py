@@ -55,6 +55,18 @@ SITES = [
      0x5FE06B, 0x11),
     ("reconcile: flag-0x10 stow in the other states, pushes and call", 0x5FE110,
      0x11),
+    # the reconcile's two forced draws: same shape, the third push is push 1
+    ("reconcile: melee draw forced by an attack target, pushes and call", 0x5FE0F1,
+     0x11),
+    ("reconcile: melee draw forced by flag 0x20, pushes and call", 0x5FE133, 0x11),
+    # the setter calls the client's play makes: an attack, an attacker-state
+    # message, and three places a ranged spell is cast. These are what says
+    # whether a remote unit that was told to attack animates its draw
+    ("play: melee attack start, pushes and call", 0x5ECD78, 0x11),
+    ("play: attacker-state message, pushes and call", 0x625832, 0x11),
+    ("play: spell of the casting unit itself, pushes and call", 0x6E5928, 0x11),
+    ("play: spell start of another caster, pushes and call", 0x6E78EB, 0x11),
+    ("play: ranged cast visual kit, pushes and call", 0x60F344, 0x11),
     ("the sheathe setter 0x611cf0, its refusal gates", 0x611CF0, 0x60),
     ("ApplySheatheChange (the instant half)", 0x611770, 0x30),
     ("AnimateSheatheChange (the animated half)", 0x611B60, 0x40),
@@ -92,6 +104,24 @@ EXPECT = {
     0x5FDFB9: bytes.fromhex("e8"),
     0x5FE073: bytes.fromhex("e8"),
     0x5FE118: bytes.fromhex("e8"),
+    # the same eight-byte window at the other seven forced-state sites: the
+    # third push carries the state the site bakes, so push 1 is the melee draw
+    # and push 2 the ranged one, and the two spell sites reached from another
+    # caster's message move edi rather than esi into ecx
+    0x5FE0F1: bytes.fromhex("6a 01 6a 01 6a 01 8b ce".replace(" ", "")),
+    0x5FE133: bytes.fromhex("6a 01 6a 01 6a 01 8b ce".replace(" ", "")),
+    0x5ECD78: bytes.fromhex("6a 01 6a 01 6a 01 8b ce".replace(" ", "")),
+    0x625832: bytes.fromhex("6a 01 6a 01 6a 01 8b ce".replace(" ", "")),
+    0x6E5928: bytes.fromhex("6a 01 6a 01 6a 02 8b ce".replace(" ", "")),
+    0x6E78EB: bytes.fromhex("6a 01 6a 01 6a 02 8b cf".replace(" ", "")),
+    0x60F344: bytes.fromhex("6a 01 6a 01 6a 02 8b cf".replace(" ", "")),
+    0x5FE0F9: bytes.fromhex("e8"),
+    0x5FE13B: bytes.fromhex("e8"),
+    0x5ECD80: bytes.fromhex("e8"),
+    0x62583A: bytes.fromhex("e8"),
+    0x6E5930: bytes.fromhex("e8"),
+    0x6E78F3: bytes.fromhex("e8"),
+    0x60F34C: bytes.fromhex("e8"),
 }
 
 # The functions this mod hooks, and where each hook and resume sits inside
@@ -111,6 +141,16 @@ HOOKS = [
     (0x5FDF80, 0x230, (0x5FDFB1, 0x5FDFB7, 0x5FDFB9)),
     (0x5FDF80, 0x230, (0x5FE06B, 0x5FE071, 0x5FE073)),
     (0x5FDF80, 0x230, (0x5FE110, 0x5FE116, 0x5FE118)),
+    (0x5FDF80, 0x230, (0x5FE0F1, 0x5FE0F7, 0x5FE0F9)),
+    (0x5FDF80, 0x230, (0x5FE133, 0x5FE139, 0x5FE13B)),
+    # the play's sites, swept from the ret that ends the function before them:
+    # a ret is an instruction end the loader and the processor both agree on, so
+    # what is one instruction start in that walk is one in the function's own
+    (0x5ECCCE, 0x140, (0x5ECD78, 0x5ECD7E, 0x5ECD80)),
+    (0x625518, 0x400, (0x625832, 0x625838, 0x62583A)),
+    (0x6E5784, 0x300, (0x6E5928, 0x6E592E, 0x6E5930)),
+    (0x6E748A, 0x500, (0x6E78EB, 0x6E78F1, 0x6E78F3)),
+    (0x60ECF6, 0x700, (0x60F344, 0x60F34A, 0x60F34C)),
 ]
 
 # The setter both sites call: mod.c resolves every site's E8 and refuses a site
@@ -157,7 +197,9 @@ def whole_text(pe, data):
 # the functions sheathe.dll reads or writes near, used only to say whether two
 # copies of the client differ anywhere a patch would care about.
 SPANS = [(0x604C70, 0x600), (0x5FDF80, 0x400), (SETTER, 0x200),
-         (0x5FFB10, 0x200), (0x458530, 0x200), (0x5FA6D0, 0x200)]
+         (0x5FFB10, 0x200), (0x458530, 0x200), (0x5FA6D0, 0x200),
+         (0x5ECCCE, 0x140), (0x625518, 0x400), (0x6E5784, 0x300),
+         (0x6E748A, 0x500), (0x60ECF6, 0x700)]
 
 
 def read_at(pe, data, va, length):

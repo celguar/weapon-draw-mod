@@ -105,9 +105,10 @@ TABLES = [
       "DETOUR": (0xB8, "mov eax,imm32"),
       "FLAG": (0x35, "modrm of push dword [disp32]"),
       "RESUME": (0x68, "push imm32")}, "ret", 0),
-    ("k_landing_stow", "STUB_S_", 43,
-     {"UNIT": (0x35, "modrm of mov [disp32],esi"),
+    ("k_landing_forced", "STUB_F_", 43,
+     {"UNIT": (0x35, "modrm of mov [disp32],<reg>"),
       "STATE": (0x05, "modrm of mov [disp32],imm32"),
+      "STATE_IMM": (0x00, "the imm32 of that mov, the state the site bakes"),
       "DETOUR": (0xB8, "mov eax,imm32"),
       "FLAG": (0x35, "modrm of push dword [disp32]"),
       "RESUME": (0x68, "push imm32")}, "ret", 0),
@@ -120,7 +121,8 @@ TABLES = [
 # that lost one of them lost the refusal rule that goes with it
 PIN_TABLES = ("k_watcher_prologue", "k_watcher_call",
               "k_reconcile_prologue", "k_reconcile_call",
-              "k_stow_call")
+              "k_stow_call", "k_draw_melee_call",
+              "k_draw_ranged_call", "k_draw_ranged_edi_call")
 
 # fallback tables, used only if mod.c cannot be read; kept in sync by hand and
 # the reason they are the same is the long comment above.
@@ -133,10 +135,10 @@ FALLBACK = {
                             "6a01ff3500000000506800000000c3",
                             {"UNIT": 4, "STATE": 10, "DETOUR": 15, "FLAG": 27,
                              "RESUME": 33}),
-    "k_landing_stow": ("609c893500000000c7050000000000000000b800000000ffd09d61"
-                       "6a01ff35000000006a006800000000c3",
-                       {"UNIT": 4, "STATE": 10, "DETOUR": 19, "FLAG": 31,
-                        "RESUME": 38}),
+    "k_landing_forced": ("609c893500000000c7050000000000000000b800000000ffd09d61"
+                         "6a01ff35000000006a006800000000c3",
+                         {"UNIT": 4, "STATE": 10, "STATE_IMM": 14, "DETOUR": 19,
+                          "FLAG": 31, "RESUME": 38}),
     "k_stub_active": ("8b0d00000000e900000000",
                       {"UNIT": 2, "JUMP": 7}),
 }
@@ -159,8 +161,8 @@ def parse_tables(source_text):
             hit = re.search(r"#define\s+STUB_ACTIVE_BYTES\s+(\d+)u?\b", source_text)
             if hit:
                 want = int(hit.group(1))
-        if pre == "STUB_S_":
-            hit = re.search(r"#define\s+STUB_STOW_BYTES\s+(\d+)u?\b", source_text)
+        if pre == "STUB_F_":
+            hit = re.search(r"#define\s+STUB_FORCED_BYTES\s+(\d+)u?\b", source_text)
             if hit:
                 want = int(hit.group(1))
         slots = {}
@@ -204,9 +206,9 @@ def detour_epilogue(map_path, md, pe, blob, base, name):
     for line in txt.splitlines():
         hit = re.search(r"([0-9a-fA-F]{8})\s+\w\s+\S*mod\.obj", line)
         # the map's symbol column is `_Name`, and one name is a prefix of another
-        # (DetourStowFlag10 of DetourStowFlag10Other), so the match is a whole
+        # (the ten DetourForcedN bodies are one name apart, so the match is a whole
         # symbol with an optional leading underscore rather than a substring: a
-        # substring here would read the wrong function's body
+        # substring here would read the wrong function's body)
         if hit and name_match.search(line):
             va = int(hit.group(1), 16)
     if va is None:
@@ -364,8 +366,11 @@ def main(argv):
 
         # ---- the detours' epilogues: nothing to clean ----------------------
         map_path = os.path.join(os.path.dirname(path), "sheathe.map")
-        for fn in ("DetourWatcher", "DetourReconcile", "DetourStowFlag4",
-                   "DetourStowFlag10", "DetourStowFlag10Other"):
+        for fn in ("DetourWatcher", "DetourReconcile",
+                   "DetourForced0", "DetourForced1", "DetourForced2",
+                   "DetourForced3", "DetourForced4", "DetourForced5",
+                   "DetourForced6", "DetourForced7", "DetourForced8",
+                   "DetourForced9"):
             cleaned, reads = detour_epilogue(map_path, md, pe, blob, base, fn)
             if cleaned is None:
                 print("   %s not in a sibling map (a copy in the game folder has"
