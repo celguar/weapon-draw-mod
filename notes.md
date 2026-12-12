@@ -850,16 +850,54 @@ were last handed the animation, so a run that installed twelve sites and
 animated only the stows is visible as `flags=t1,t2,t3` rather than as a
 silent install line.
 
+### The refusal the first run of this image wrote, and what it cost
+
+The first launch of the ten-site image never reached a hook: `Load` refused and
+the loader said the DLL was not there. The log had the reason, twice:
+
+```
+the forced-state site at 0x5fdfb9 does not agree with the pinned window it is
+paired with: its state, its third push or the register it moves into ecx is not
+what its table row says, refusing to patch
+the landing page could not be built: refusing to run half-patched
+```
+
+That is the table check doing its job on a table that was right. The check
+compared `pin[7]` — the modrm of the site's `mov ecx,<reg>`, `0xCE` for esi and
+`0xCF` for edi — against `g_forced_this[k]`, which is the modrm of the landing's
+`mov dword [g_arg_unit],<reg>`, `0x35` for esi and `0x3D` for edi. The two
+instructions keep the same register in different modrm fields: `8B CE` is
+`mod 11, reg 001 (ecx), rm 110 (esi)`, so the register is in the **rm** field,
+while `89 35` is `mod 00, reg 110 (esi), rm 101 (disp32)`, so it is in the
+**reg** field. `0xCE` and `0x35` are both esi and neither equals the other, so
+the check read a correct row as a wrong one and refused before any page was
+asked for. The fix compares the fields, not the bytes:
+
+```c
+#define MODRM_REG(m) (((unsigned char)(m) >> 3) & 0x07u)
+#define MODRM_RM(m)  ((unsigned char)(m) & 0x07u)
+```
+
+and both places that made the comparison — the table check and the landing's own
+read-back, one step later in the loop that fills each landing — now use it, so
+the second would have refused even with the first fixed. The check is still for
+what it was written for, and the run shows it: a row whose state disagrees with
+its pin's third push, or whose register disagrees with the `mov ecx` the site
+really makes, still refuses. It was only ever comparing the wrong two bytes of
+the right pair.
+
 ### What was put into the client for the run that decides this
 
-The client folder's `sheathe.dll` was still the stow-only image, 153088 bytes
-`9186476597b2`, so it was kept as `sheathe-prev-image.dll` in the scratch folder
-and replaced with `out\sheathe.dll`, 155648 bytes `5578bfd9930e` — the image
-whose `Load` returns 0 only if all twelve sites pass their pins. The client's
-copy of the addon was the 29663-byte revision that still prints the two-number
-`flags=` figure; the trio in `addon\SheatheTest\` (196 / 30517 / 1055 bytes)
-replaced it, which is what makes `/sheathe probe` answer with the site letters.
-The folder's mode file was rewritten from `awctv` to `awctov`, all twelve sites
-with a line per change, and `dlls.txt` still names `sheathe.dll` beside
-`ShadowMaps.dll`. So the next run's log line says whether the twelve installed,
-and its `flags=` letters say which of them a remote unit's attack reached.
+The client folder's `sheathe.dll` was the stow-only image, 153088 bytes
+`9186476597b2`; it was kept as `sheathe-prev-image.dll` in the scratch folder.
+The ten-site image that went in over it was the one that refused above,
+155648 bytes `5578bfd9930e`, and it is kept as `sheathe-refusing-image.dll`;
+the fixed build, 155648 bytes `33d180a25fb0`, is what is deployed now. The
+client's copy of the addon was the 29663-byte revision that still prints the
+two-number `flags=` figure; the trio in `addon\SheatheTest\` (196 / 30517 /
+1055 bytes) replaced it, which is what makes `/sheathe probe` answer with the
+site letters. The folder's mode file was rewritten from `awctv` to `awctov`, all
+twelve sites with a line per change, and `dlls.txt` still names `sheathe.dll`
+beside `ShadowMaps.dll`. So the next run's log line says whether the twelve
+installed, and its `flags=` letters say which of them a remote unit's attack
+reached.

@@ -419,6 +419,17 @@ static const unsigned char g_forced_pin[FORCED_SITES] = {
 static const unsigned char g_forced_this[FORCED_SITES] = {
     0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x35u, 0x3Du, 0x3Du
 };
+/* The two modrm fields that name a register, because the two instructions that
+ * carry one keep it in different ones. The site's `mov ecx,<reg>` is
+ * `8B <modrm>` and keeps its register in the rm field -- 0xCE is `mov ecx,esi`,
+ * 0xCF `mov ecx,edi` -- while the landing's `mov dword [disp32],<reg>` is
+ * `89 <modrm>` and keeps it in the reg field -- 0x35 stores esi, 0x3d edi. The
+ * same unit is therefore 6 in the pin's rm field and 6 shifted out of the
+ * store's reg field, and a check that compared the two modrm bytes directly
+ * would refuse a table that is right, which is what the first run of this image
+ * did: it read `0xCE` against `0x35` and called the correct row wrong. */
+#define MODRM_REG(m) (((unsigned char)(m) >> 3) & 0x07u)
+#define MODRM_RM(m)  ((unsigned char)(m) & 0x07u)
 /* The name the log prints for each site: what forces it, in the words the document
  * uses, so a per-change line can be matched to the animation or the play that made
  * the change. */
@@ -1133,7 +1144,7 @@ static int BuildStub(void)
         pin = ForcedPin(k);
         if (pin[4u] != 0x6Au
             || pin[6u] != 0x8Bu
-            || pin[7u] != g_forced_this[k]
+            || MODRM_RM(pin[7u]) != MODRM_REG(g_forced_this[k])
             || (DWORD)pin[5u] != (DWORD)g_forced_state[k]
             || g_forced_state[k] > 2u) {
             snprintf(msg, sizeof msg,
@@ -1240,7 +1251,7 @@ static int BuildStub(void)
          * slots are still zeroes */
         if (want_f[k][STUB_F_BYTE_SEND] != pin[1u]
             || want_f[k][STUB_F_BYTE_STATE] != pin[5u]
-            || want_f[k][STUB_F_SLOT_UNIT_REG] != pin[7u]) {
+            || MODRM_REG(want_f[k][STUB_F_SLOT_UNIT_REG]) != MODRM_RM(pin[7u])) {
             snprintf(msg, sizeof msg,
                      "the forced-state landing for the site at %#x does not re-push"
                      " the send and the state its own pinned pushes carried: the"
