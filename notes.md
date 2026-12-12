@@ -878,21 +878,52 @@ asked for. The fix compares the fields, not the bytes:
 #define MODRM_RM(m)  ((unsigned char)(m) & 0x07u)
 ```
 
-and both places that made the comparison — the table check and the landing's own
-read-back, one step later in the loop that fills each landing — now use it, so
-the second would have refused even with the first fixed. The check is still for
-what it was written for, and the run shows it: a row whose state disagrees with
-its pin's third push, or whose register disagrees with the `mov ecx` the site
-really makes, still refuses. It was only ever comparing the wrong two bytes of
-the right pair.
+and both places that compared the two modrms — the table check and the landing's
+own read-back, one step later in the loop that fills each landing — now use it.
+The check is still for what it was written for, and the run shows it: a row whose
+state disagrees with its pin's third push, or whose register disagrees with the
+`mov ecx` the site really makes, still refuses. It was only ever comparing the
+wrong two bytes of the right pair.
+
+### The second refusal, one step later, and the other half of the same mistake
+
+With the table check fixed, the next launch got further and refused again, on
+the landing's own read-back:
+
+```
+the forced-state landing for the site at 0x5fe0f9 does not re-push the send and
+the state its own pinned pushes carried: the resumed call would get arguments
+the site never had
+```
+
+Same class, other direction. `k_landing_forced` bakes `push 1 / push 1 / push 0`
+in its re-push trio because the three stow sites were the first ones the table
+was written for, and the install filled every *slot* — detour, flag, unit, state
+address, the state's `imm32`, resume — but never the two baked **immediates** the
+landing re-pushes. The three stows matched by luck, state 0 against the table's
+0; `0x5fe0f9` bakes `push 1`, so its copy still re-pushed 0 and the read-back
+caught it. The fill now takes both bytes out of the site's own pin:
+
+```c
+want_f[k][STUB_F_BYTE_SEND]  = pin[1u];
+want_f[k][STUB_F_BYTE_STATE] = pin[5u];
+```
+
+so the resumed call pushes the send and the state the site itself pushed, and the
+read-back stays what it was: a comparison of the copy that is about to go into
+the page against the pin, not against the table whose slots are still zeroes.
+Both refusals were a per-site fact stored as a table constant, and both are now
+read from the row instead of baked.
 
 ### What was put into the client for the run that decides this
 
 The client folder's `sheathe.dll` was the stow-only image, 153088 bytes
 `9186476597b2`; it was kept as `sheathe-prev-image.dll` in the scratch folder.
-The ten-site image that went in over it was the one that refused above,
-155648 bytes `5578bfd9930e`, and it is kept as `sheathe-refusing-image.dll`;
-the fixed build, 155648 bytes `33d180a25fb0`, is what is deployed now. The
+The ten-site image that went in over it refused twice, once at the table check
+(155648 bytes `5578bfd9930e`, kept as `sheathe-refusing-image.dll`) and once at
+the landing's read-back (155648 bytes `33d180a25fb0`, kept as
+`sheathe-refusing-image2.dll`); the build that fills both from the row,
+155648 bytes `dedd9e7d1b44`, is what is deployed now. The
 client's copy of the addon was the 29663-byte revision that still prints the
 two-number `flags=` figure; the trio in `addon\SheatheTest\` (196 / 30517 /
 1055 bytes) replaced it, which is what makes `/sheathe probe` answer with the

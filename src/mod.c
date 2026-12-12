@@ -1239,6 +1239,15 @@ static int BuildStub(void)
         memcpy(want_f[k] + STUB_F_SLOT_STATE, &value, 4u);
         value = (DWORD)g_forced_state[k];
         memcpy(want_f[k] + STUB_F_SLOT_STATE_IMM, &value, 4u);
+        /* the landing re-pushes the state its site baked, and the table carries
+         * the stow's 0 in that slot because the three stow sites were the first
+         * ones this table was written for: a draw site's copy has to take the
+         * state out of its own pin, or the resumed call would push the away
+         * state for a unit that was about to draw. The send is 1 in every pin
+         * and the table bakes 1, but it is read from the pin for the same
+         * reason the state is. */
+        want_f[k][STUB_F_BYTE_SEND] = pin[1u];
+        want_f[k][STUB_F_BYTE_STATE] = pin[5u];
         /* the resume of a forced-state site is its call minus 2, the mov that puts
          * `this` in ecx: the hook stood one byte before that pair's start, on the
          * site's first push, and left the third push's immediate as a byte the
