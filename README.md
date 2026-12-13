@@ -19,6 +19,10 @@ the server writes UNIT_FIELD_BYTES_2 (field 164) for a remote player
    -> the sequence's $SHL / $SHR events -> OnSheatheEvent -> PlaySheatheSound
 ```
 
+The same sheathe changes also take the quiver or ammo pouch off the body, and
+the mod can refuse that unequip so the pouch stays on: see *The quiver's hide,
+and the hook that keeps it*.
+
 ## The client's facts
 
 From `benilla-re`, `systems/objectlayer/sheathing.md` and
@@ -152,6 +156,52 @@ serve both: `this` is the register the site moves into `ecx` two bytes later
 the site pushes last (`ecx`, `eax`). So the landing reads both from registers,
 not from `esp`.
 
+## The quiver's hide, and the hook that keeps it
+
+The stock client also takes the quiver or ammo pouch off the body whenever the
+weapons go back, and that unequip is the one thing this mod hooks that is not a
+call of the setter. `UnequipCharacterSlot` at `0x478960` removes a body-slot
+item from the character component -- `this` in `ecx`, the body slot as its one
+stack argument -- and its slot-11 arm at `0x478a18` is the quiver's:
+`cmp ebx, 0xb`, the model at `[esi+0x38]` into `ecx`, attachment `0x1a` into
+`edx`, `call 0x47a380` to detach it, and the record at `[esi+0x4d4]` cleared.
+The quiver is body slot 11 and nothing else: its record is found by
+`FindItemByClass` (class 11) rather than by an equipment slot, the attach path
+builds `Item\ObjectComponents\Quiver\` plus the record's model name and
+attaches it at attachment 26, and there is no manual-unequip path to it -- the
+only way the quiver leaves the body is this function.
+
+It is unequipped from exactly four places, and all four are sheathe or ranged
+changes, which is why hooking the function's entry covers every scenario the
+stock client hides the quiver in:
+
+| push | call | inside |
+| --- | --- | --- |
+| `0x611813` | `0x611815` | `0x611770`, ApplySheatheChange: the change out of state 2 to state 0 |
+| `0x611ba6` | `0x611ba8` | `0x611b60`, AnimateSheatheChange: the same change, the animated half |
+| `0x611f17` | `0x611f19` | `0x611e10`, RefreshRangedWeaponModel: the nonzero argument passed when the ranged state ends |
+| `0x5def7f` | `0x5def81` | `0x5dee30`, OnVisibleItemChanged: the visible item of the ranged slot, offset `0x11`, changing |
+
+The function has 39 callers in all; of the rest, the only one that can still
+reach slot 11 is the loop at `0x5044b7` that clears slots 0 through 11 of a
+DressUpModel's component, and the entry hook covers that one too. The hook is
+the five-byte `E9` at the entry, over the seven-byte prologue
+`55 8b ec 53 8b 5d 08`; the landing stores the body slot and the component in
+two globals, calls the detour, and then either replays all seven bytes and
+jumps back into the function at `0x478967` -- the stock unequip -- or answers
+`ret 4` without touching the record or the attachment, and the quiver stays on.
+The skip is safe in every scenario because the set path is self-cleaning: the
+equip detaches attachment `0x1a` before it attaches the new quiver model, so an
+old quiver is replaced cleanly at the next equip, and an unequip of a slot with
+no record is already a no-op the stock function answers with its own cleanup.
+
+The detour keeps the quiver only when the `sheatheQuiver` CVar says 1 -- the
+addon's checkbox -- and never at rung `s`, where the whole run keeps the stock
+behavior; the stats line's `quiver=` figure counts the unequips kept since the
+install. There is no unit gating and no direction filter: the control is a
+plain yes-or-no over every unequip of slot 11, which is what "in any scenario"
+has to mean for a hook that stands at the function's own entry.
+
 ## Building
 
 CMake (3.10+) plus an MSVC toolchain that can target 32-bit Windows, **and the
@@ -195,17 +245,18 @@ version 5.0"`) and a 32-bit DLL already carries the subsystem the client loads.
 | `verify_dll.py` | reads the tables and the slot defines out of `src/mod.c`, then checks them in the linked image: the detours' epilogues, the landings disassembled straight out of `.rdata`, the esp walk, the pins |
 | `probe_hooksite.py` `probe_hooksite.local.txt` | the same pinned windows against a real `WoW.exe`: the bytes, capstone's instruction boundaries, and every E9/resume address proven to be an instruction start |
 | `notes.md` | how the sites were found, and what was ruled out on the way |
-| `addon\SheatheTest\` | the debug addon: `/weapondraw` (`/sheathe` still answers), the readout frame, and the key bindings — what the mod's five CVars turn into in game |
+| `addon\WeaponDraw\` | the debug addon: `/weapondraw` (`/sheathe` still answers), the window with its quiver checkbox, the readout frame, and the key bindings — what the mod's six CVars turn into in game |
 
 ## Hook contract
 
 `weapondraw.dll` refuses, and logs why, rather than patching a client that is not
 the build it was written for:
 
-1. the nine-byte prologue of each hooked function, and the seven pinned bytes of
-   each register-form call window or the eight pinned bytes of each immediate-form
-   one, must match — a site whose window does not match is skipped by name, and
-   the other sites still install;
+1. the nine-byte prologue of each hooked function, the quiver function's
+   seven-byte prologue and nineteen-byte slot-11 arm, and the seven pinned bytes
+   of each register-form call window or the eight pinned bytes of each
+   immediate-form one, must match — a window that does not match refuses the
+   whole install, since a hook cannot sit on a site the pins do not describe;
 2. the byte at each site must be `e8`, and its `rel32` must resolve to the
    setter at `0x611cf0` — a pinned window whose call lands elsewhere is a
    different function that happens to look alike;
@@ -292,6 +343,12 @@ this client at all, `s` says whether the store, the landing and the run-back
 survive a real sheathe change with the behavior untouched, and `a` is where the
 flag changes.
 
+The quiver's hook is the one hook the ladder has no letter for: it installs on
+every rung that installs hooks -- `s`, `a` and `f` -- and rung `n` checks its
+pins without hooking it, but the mode file never says what it does: the
+`sheatheQuiver` CVar decides, and rung `s` keeps the stock hide whatever the
+control says.
+
 ## Logging (`weapondraw-mod.log.txt`, next to the `.dll`)
 
 One install line names the rung, the two register-form hook sites (the watcher and
@@ -330,7 +387,7 @@ made up, and a `current` that is not one of the three states is called out
 separately. It returns `EXCEPTION_CONTINUE_SEARCH`, so the client's own reporter
 still writes its usual `Errors\*.txt` afterwards.
 
-## In-game controls (`sheatheLoaded`, `sheatheAnim`, `sheatheUnits`, `sheatheStats`, `sheatheNote`)
+## In-game controls (`sheatheLoaded`, `sheatheAnim`, `sheatheUnits`, `sheatheStats`, `sheatheNote`, `sheatheQuiver`)
 
 A 1.12 addon has exactly one way to reach a `.dll`: the CVar. Its Lua cannot call
 an exported function and cannot open a file, and `SetCVar` is the only thing an
@@ -375,8 +432,9 @@ ecx/edx-plus-stack, and the shipped image's calls read back as the client wants:
 | `sheatheLoaded` | read by the addon | `1`: its only purpose is to exist, so the addon's probe can tell "the mod is loaded and its channel registered" from "the mod is not there" |
 | `sheatheAnim` | read by the mod | `1` or `0`: whether the flag may change this run. The rung's only live part — a run that is installed can still be told to keep the stock at-once change, from in game |
 | `sheatheUnits` | read by the mod | the mode file's own grammar, minus the rung and the sites: `p`, `k`, `v`, `q`, `d`, `z`, `h`, `#1,8,11`, `x40` (see `notes.md` §11 for what the direction and the alive gate are for, and §12 for the draw sites). Site letters are not accepted here — which sites get hooked is a choice the install already made. Empty means "back to what the mode file asked for", which the mod keeps as a snapshot |
-| `sheatheStats` | written by the mod | the run's whole state, one padded line: `mode=;hooks=;anim=;units=;visits=;refused=;different=;flags=;lua=;page=;controls=`. `hooks=` is the letters of the sites that installed, `w`, `c`, `t1`…`t5` and `o1`…`o5` concatenated, and `-` when none was; `refused=` is kind,class,cap,direction,dead; `flags=` is the same letters, only for the sites whose resumed call was last handed the animation rather than the stock at-once change, `-` when none |
+| `sheatheStats` | written by the mod | the run's whole state, one padded line: `mode=;hooks=;anim=;quiver=;units=;visits=;refused=;different=;flags=;lua=;page=;controls=`. `hooks=` is the letters of the sites that installed, `w`, `c`, `t1`…`t5` and `o1`…`o5` concatenated, and `-` when none was; `quiver=` is a tally, not a state: how many unequips of the quiver the mod has kept since the install; `refused=` is kind,class,cap,direction,dead; `flags=` is the same letters, only for the sites whose resumed call was last handed the animation rather than the stock at-once change, `-` when none |
 | `sheatheNote` | written by the mod | one line at a time, `<number> <text>`: the number only moves when there is something new to say, so the addon can tell a new note from the same one |
+| `sheatheQuiver` | read by the mod | `1` or `0`: whether the stock unequip of the quiver or ammo pouch runs. `1` keeps the quiver on the body whenever the weapons go back, `0` lets the stock client hide it. The addon's checkbox and `/weapondraw quiver on|off` set it, and the mode file cannot: it is the one control with no rung letter |
 
 The two written channels are filled **inside the client's own string**, in place,
 and only while that string is still the width it was registered with — 400 and
@@ -394,7 +452,7 @@ line again.
 
 The controls are read at the moment a sheathe change happens, because the mod has
 no per-frame hook — it hooks the sheathe machinery, not the renderer. That is why
-every control here takes effect at the **next** change, and why `addon\SheatheTest\`
+every control here takes effect at the **next** change, and why `addon\WeaponDraw\`
 is built around the landing counter rather than around a button: a crowded city
 answers in milliseconds and a lone stand answers never, which is the same fact the
 log's "the landings ran N times" line carries.
@@ -417,23 +475,39 @@ its `hooks=` letters are the ones that name what a run actually had.
 Both build paths were run and both images verified:
 
 ```
-build\Release\weapondraw.dll  156672 bytes  imagebase 0x10000000  machine 0x14c
-out\weapondraw.dll            155648 bytes  imagebase 0x14000000  machine 0x14c
-   export Load at RVA 0x2140 / 0x20b0 (ordinal 1)   imports: kernel32.dll only
+build\Release\weapondraw.dll  159744 bytes  imagebase 0x10000000  machine 0x14c
+out\weapondraw.dll            159232 bytes  imagebase 0x14000000  machine 0x14c
+   export Load at RVA 0x2310 / 0x2250 (ordinal 1)   imports: kernel32.dll only
    k_landing_watcher   38 bytes in .rdata, tail c3
    k_landing_reconcile 38 bytes in .rdata, tail c3
    k_landing_forced    43 bytes in .rdata, tail c3, laid out ten times in the
                                             landing page at 128 + 64*k, 128..704,
                                             with the predicate stub at 768
    k_stub_active       11 bytes in .rdata, tail e9 to the client's IsActivePlayerUnit
-   esp walk, all three tables: pushal pushfd mov mov mov call popfd popal
+   k_landing_quiver    48 bytes in .rdata, tail c2 04 00, at landing-page offset
+                                            779, right after the predicate stub
+                                            -- the last thing the page holds
+   esp walk, the three setter tables: pushal pushfd mov mov mov call popfd popal
                                             push push push push ret, -16 after
                                             the last ret
-   DetourWatcher / DetourReconcile / DetourForced0 … DetourForced9 epilogues:
-     plain c3 ret, no stack-slot read at or past [ebp+8] in any body
-   pins: k_watcher_prologue k_watcher_call k_reconcile_prologue k_reconcile_call
-     k_stow_call k_draw_melee_call k_draw_ranged_call k_draw_ranged_edi_call,
-     each 8 bytes and each present in exactly one section
+   esp walk, the quiver table: pushal pushfd mov mov mov mov call test jne
+                                            popfd popal push mov push mov jmp
+                                            popfd popal ret -- the test sits on
+                                            the detour's answer before any pop,
+                                            because popal restores eax, and the
+                                            jne's target is the skip's own
+                                            popfd/popal/ret 4 while the
+                                            fall-through replays the copied
+                                            prologue and jmps back into the
+                                            function
+   DetourWatcher / DetourReconcile / DetourQuiver / DetourForced0 … DetourForced9
+     epilogues: plain c3 ret, no stack-slot read at or past [ebp+8] in any body
+   pins: k_watcher_prologue (9 bytes) k_watcher_call (7) k_reconcile_prologue (9)
+     k_reconcile_call (7) k_stow_call k_draw_melee_call k_draw_ranged_call
+     k_draw_ranged_edi_call (8 each), each present in exactly one section, and
+     the quiver's two: k_quiver_prologue (7) in two -- the landing's own copy in
+     .rdata and a coincidence inside the DLL's own code -- k_quiver_slot11 (19)
+     in exactly one
 ```
 
 The landings are 38 bytes for the two register-form sites and 43 for the one table
@@ -454,6 +528,19 @@ arguments for the same reason: with no stack parameters there is nothing to clea
 so the epilogue can only be a plain `ret` and no `add esp,N` in the landing can
 disagree with the compiler's choice.
 
+The quiver landing walks a different stack because it is not entered through a
+`call` whose arguments have to be re-pushed: the hook's `E9` jumped here, so at
+its first byte `esp = S` with the return address at `[S]` and the body slot at
+`[S+4]`. `pushad`/`pushfd` take it to `S-36`, the slot is read back from
+`[esp+0x28]` — `S+4` again — the zero-argument `DetourQuiver` answers, and
+`popfd`/`popad` close the window at `S` with every register back. From there the
+two paths differ only in who pops what: the skip answers `ret 4`, which pops the
+return address and the slot argument and lands at `S+8`, exactly the stack the
+stock function's own `ret 4` would have left; the run path replays the seven
+prologue bytes the hook covered and jumps back into the function at `0x478967`,
+where the stock prologue's pushes and the function's own pops and `ret 4` do the
+rest.
+
 ## Install
 
 Put `weapondraw.dll` in the client's folder and name it in `dlls.txt` (VanillaFixes
@@ -462,11 +549,11 @@ exported `Load` on the main thread later). `DllMain` installs nothing, so a
 loader that never calls `Load` leaves no log lines at all — which is what a run
 with no log means.
 
-The debug addon is separate: copy `addon\SheatheTest` into the client's `AddOns`
-folder next to `WoW.exe`, so the client finds `SheatheTest\SheatheTest.toc`. It
-does nothing the mod is not already doing — it turns the mod's five CVars into a
-`/weapondraw` command (`/sheathe` still answers), a readout and key bindings, and
-it pads the two written
+The debug addon is separate: copy `addon\WeaponDraw` into the client's `AddOns`
+folder next to `WoW.exe`, so the client finds `WeaponDraw\WeaponDraw.toc`. It
+does nothing the mod is not already doing — it turns the mod's six CVars into a
+`/weapondraw` command (`/sheathe` still answers), the window with its quiver
+checkbox, a readout and key bindings, and it pads the two written
 channels back to the width the mod writes into. With the addon absent, the mode
 file is the whole setting and the log is the whole readout.
 
@@ -506,7 +593,7 @@ for none and the addon's controls did nothing.
 
 Three `WoW.exe` copies on this machine carry the banner `Build 5875 (Sep 19 2006
 20:32:39)` and were checked with `probe_hooksite.py`, which exits 0 for all three
-and ends with `clients 3  distinct pinned windows 21 of 21`:
+and ends with `clients 3  distinct pinned windows 23 of 23`:
 
 ```
 I:\code\wow\turtle\1_17_2\tools\SetupScript\Patch_1.17.0\WoW.exe
@@ -526,7 +613,13 @@ For all three, every pinned window matched: the nine-byte prologues of `0x604c70
 the play reaches with `push 1`, and `0x6e5928`, `0x6e78eb` and `0x60f344` for the
 three that bake `push 2`. The last two of those windows end in `8b cf`, the
 `mov ecx, edi` the two spell sites reached from another caster's message use, and
-each of the twelve sites' `E8` resolves to the setter at `0x611cf0`. Capstone
+each of the twelve sites' `E8` resolves to the setter at `0x611cf0`. The quiver's
+function carries two pins of its own: the seven-byte prologue at `0x478960` and
+the nineteen-byte slot-11 arm at `0x478a18`, whose `E8` resolves to the detach at
+`0x47a380`. The hook stands at the function's own entry, so there is no resume
+sweep for it the way there is for the twelve: the seven pinned bytes decode to
+exactly four instructions, and the resume at `0x478967` is the byte after them,
+which is the pin's own proof of the boundary. Capstone
 proves that the hook address, the resume address and the call address are
 instruction starts in every one of the eight functions, so the five-byte
 overwrite cannot begin in the middle of an instruction: in the reconcile the walk
@@ -552,11 +645,13 @@ altogether**, and those are other mods' work: `E9` jumps into other mods' code,
 `90` padding, and `CC`-filled slots that have been filled in. What matters is that
 none of them falls inside any function the mod reads: the probe sweeps the whole
 span `0x5fa6d0..0x611d6c`, which covers `IsActivePlayerUnit`, the two register-form
-hook sites and the setter with its refusal gates, and it sweeps the five functions
+hook sites and the setter with its refusal gates, it sweeps the five functions
 the play sites sit in — from `0x5eccce` over `0x140` bytes, `0x625518` over `0x400`,
 `0x6e5784` over `0x300`, `0x6e748a` over `0x500` and `0x60ecf6` over `0x700` — and
-no difference is inside any of them. So this mod's five bytes at each of the twelve
-sites are the only ones anyone has taken at those calls.
+it sweeps the quiver's own function, `0x478960` over `0x140` bytes, entry to its
+`ret 4` — and no difference is inside any of them. So this mod's five bytes at each
+of the twelve sites and at the quiver's entry are the only ones anyone has taken
+there.
 
 ## Honest limits
 
@@ -581,6 +676,11 @@ sites are the only ones anyone has taken at those calls.
   `ao` and `a` are the runs that decide whether an attack or a spell animates the
   draw, and a crash report after one of them names the play hooks rather than the
   channel or the stows.
+- The quiver's keep has not been watched in game yet either. The hook stands at
+  the entry of the function, so every unequip of slot 11 passes through the
+  detour, but the watch that would prove it is the stats' `quiver=` figure moving
+  while the checkbox is ticked, and a weapon change that takes the pouch off with
+  the checkbox off and leaves it on with the checkbox ticked.
 - The direction is a property of the call site, not of the flag: a change is
   animated only where a hooked setter call hands it `instant 0`, and the setter
   has several call sites. `d` and `z` are filters over what is already hooked and
@@ -597,7 +697,7 @@ sites are the only ones anyone has taken at those calls.
   the client saves a CVar to `Config.wtf` once it differs from its registered
   default and reads the saved one back trimmed, so from the second login on those
   strings are shorter than 400 and 200 and the mod refuses to write into them. The
-  log says why once per channel, and `addon\SheatheTest\` pads them back. The two
+  log says why once per channel, and `addon\WeaponDraw\` pads them back. The two
   control CVars (`sheatheAnim`, `sheatheUnits`) have no such limit: the mod only
   reads them.
 - State 2 (ranged) stays refused for Paladin, Shaman and Druid, because that is

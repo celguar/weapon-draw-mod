@@ -5,10 +5,10 @@ probe_hooksite.py -- re-check the weapondraw.dll hook sites on a real 1.12.1 cli
 weapondraw.dll refuses to patch unless the bytes at its hook addresses match what
 benilla-re documented for build 5875, so this script is the build-time sanity
 check behind that rule: it prints the prologue, the pinned call window and the
-setter call of every function the mod touches, asserts the expected bytes, and
-proves that all the clients you point it at carry IDENTICAL .text at the
-addresses the mod uses (a Turtle-Wow flavor and a vanilla copy take the same
-patch because their code is the same).
+setter call of every function the mod touches, the quiver's entry and its
+slot-11 arm, asserts the expected bytes, and proves that all the clients you
+point it at carry IDENTICAL .text at the addresses the mod uses (a Turtle-Wow
+flavor and a vanilla copy take the same patch because their code is the same).
 
 Usage
     python probe_hooksite.py [<WoW.exe> ...]  (default: the WoW.exe list in
@@ -24,7 +24,11 @@ What it prints
     the other half of the rule: pinning the right bytes at an address that is
     the middle of an instruction is as wrong as pinning the wrong ones. And it
     resolves each site's E8 and requires the call to land on the setter at
-    0x611cf0, the same check mod.c makes before it writes anything.
+    0x611cf0, the same check mod.c makes before it writes anything. The quiver's
+    function is checked by its two pins instead of a HOOKS sweep: its entry,
+    whose seven bytes prove the resume boundary the five-byte hook leaves behind,
+    and its slot-11 arm, whose bytes the pin already carries the E8 that detaches
+    the quiver model.
 
 Exit code 0 = every expected byte sequence matched on every client. Non-zero
 means one of them is not the build the mod was written for, and the mod would
@@ -74,6 +78,14 @@ SITES = [
     ("OnSheatheEvent ($SHL / $SHR: weapon move + sound)", 0x5FFB10, 0x30),
     ("PlaySheatheSound", 0x458530, 0x30),
     ("IsActivePlayerUnit (the thiscall the page's stub jumps to)", 0x5FA6D0, 0x20),
+    # the quiver's function, UnequipCharacterSlot: the entry the mod's E9 stands
+    # on -- the five bytes cover the first five of the seven-byte prologue and
+    # the resume is the two bytes after them -- and the slot-11 arm inside it,
+    # which detaches attachment 0x1a, the quiver model, and clears the record.
+    # The function ends at its ret 4 at 0x478a9b, two nops of padding after it.
+    ("UnequipCharacterSlot, the entry the quiver hook stands on", 0x478960, 0x30),
+    ("UnequipCharacterSlot: the slot-11 arm, detach of attachment 0x1a", 0x478A18,
+     0x20),
 ]
 
 # What mod.c verifies at runtime before it writes the E9. Each window is the
@@ -122,6 +134,15 @@ EXPECT = {
     0x6E5930: bytes.fromhex("e8"),
     0x6E78F3: bytes.fromhex("e8"),
     0x60F34C: bytes.fromhex("e8"),
+    # the quiver's two pins, the same bytes mod.c's CheckPins compares: the
+    # entry's seven-byte prologue -- push ebp / mov ebp,esp / push ebx /
+    # mov ebx,[ebp+8] -- and the slot-11 arm: cmp ebx,0xb, jne past the arm,
+    # the model in ecx, attachment 0x1a in edx, the E8 that detaches it, and
+    # the first byte of the record's clear. The arm's E8 resolves to the same
+    # 0x47a380 on every client that carries these bytes, which is what the pin
+    # proves without a second check.
+    0x478960: bytes.fromhex("55 8b ec 53 8b 5d 08".replace(" ", "")),
+    0x478A18: bytes.fromhex("83 fb 0b 75 1a 8b 4e 38 ba 1a 00 00 00 e8 56 19 00 00 89".replace(" ", "")),
 }
 
 # The functions this mod hooks, and where each hook and resume sits inside
@@ -195,11 +216,13 @@ def whole_text(pe, data):
 
 
 # the functions weapondraw.dll reads or writes near, used only to say whether two
-# copies of the client differ anywhere a patch would care about.
+# copies of the client differ anywhere a patch would care about. The quiver's
+# span is the whole function, entry to its ret 4 plus the two padding nops: the
+# next function starts at 0x478aa0, one byte past the span.
 SPANS = [(0x604C70, 0x600), (0x5FDF80, 0x400), (SETTER, 0x200),
          (0x5FFB10, 0x200), (0x458530, 0x200), (0x5FA6D0, 0x200),
          (0x5ECCCE, 0x140), (0x625518, 0x400), (0x6E5784, 0x300),
-         (0x6E748A, 0x500), (0x60ECF6, 0x700)]
+         (0x6E748A, 0x500), (0x60ECF6, 0x700), (0x478960, 0x140)]
 
 
 def read_at(pe, data, va, length):

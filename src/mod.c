@@ -101,6 +101,38 @@
  * model, and still sends nothing here, because both sites pass send 0 and 1 and
  * the watcher passes 0 at all.
  *
+ * THE QUIVER HOOK.
+ *
+ * A third hook, and the only one that is not a call of the setter: the quiver
+ * or ammo pouch the stock client takes off a player when the weapons go back.
+ * The quiver is character body slot 11 -- a record at [comp+0x4d4] on the
+ * character component, the model attached at attachment 0x1a -- and the one
+ * function that removes it is UnequipCharacterSlot at 0x478960: `this` in ecx,
+ * the body slot on the stack, and the slot-11 arm detaches attachment 0x1a and
+ * clears the record. It is called with 11 from exactly four sites, all of them
+ * sheathe or ranged-weapon changes -- RefreshRangedWeaponModel leaving the
+ * ranged state (0x611f17), ApplySheatheChange going 2 to 0 (0x611813),
+ * AnimateSheatheChange (0x611ba6) and CGPlayer_C's OnVisibleItemChanged when
+ * the quiver item itself changes (0x5def7f) -- while the other thirty-five
+ * callers pass slots 0 to 10.
+ *
+ * So the hook stands at the function's entry rather than at a call site: the
+ * five bytes of the prologue become an E9 to a landing of its own shape, which
+ * stores the body slot and the component in two globals, calls one C detour,
+ * and then either replays the seven prologue bytes it copied and jumps back
+ * into the function at 0x478967 -- the stock unequip -- or answers `ret 4`
+ * without touching the record or the attachment, and the quiver stays on. The
+ * set path is what makes the skip safe in every scenario: EquipBodySlot
+ * detaches attachment 0x1a before AttachQuiverModel, so the old quiver is
+ * replaced cleanly at the next equip, and an unequip of a slot with no record
+ * is already a no-op the stock function answers with its own cleanup and ret.
+ *
+ * The detour keeps the quiver only when the sheatheQuiver CVar says 1, which
+ * is the addon's checkbox, and never at rung s: like the setter sites' flags,
+ * the control is read at the change it decides, so the checkbox takes effect
+ * at the next sheathe change, and the stats line's quiver= figure is the count
+ * of unequips the mod has kept.
+ *
  * WHY THE CALL TAKES NO ARGUMENTS.
  *
  * The landing stores `this` and the state in two globals and calls a function
@@ -504,6 +536,44 @@ static const unsigned char *ForcedPin(unsigned k)
  * stub of our own rather than by pushing an argument. */
 #define ADDR_IS_ACTIVE_PLAYER_UNIT 0x5fa6d0u
 
+/* The quiver's hide, and the function that makes it. UnequipCharacterSlot
+ * removes a body-slot item from the character component: `this` in ecx is the
+ * component, the body slot is the one stack argument, and the slot-11 arm --
+ * pinned below at its own address -- detaches attachment 0x1a, the quiver
+ * model, and clears the record at [comp+0x4d4]. The quiver is body slot 11 and
+ * nothing else: its record is found by FindItemByClass rather than by an
+ * equipment slot, and of the function's 39 callers the four that pass 11 as an
+ * immediate are all sheathe or ranged-weapon changes (0x611f17, 0x611813,
+ * 0x611ba6, 0x5def7f), which is why hooking the function's entry covers every
+ * scenario the stock client hides the quiver in. The only caller that reaches
+ * 11 another way is the loop at 0x5044b7 that clears slots 0 through 11 of a
+ * DressUpModel's component, and the entry hook covers that one too. The hook's
+ * five bytes are the first five of the seven-byte
+ * prologue: the tail of `mov ebx, [ebp+8]` is left in the client as bytes the
+ * jmp never reaches, and the landing replays all seven bytes itself and
+ * resumes at the function's +7, the instruction after the prologue. */
+#define ADDR_UNEQUIP_CHARACTER_SLOT 0x478960u
+#define ADDR_UNEQUIP_RESUME  (ADDR_UNEQUIP_CHARACTER_SLOT + 7u)
+/* The arm of the function that is the quiver's: `cmp ebx, 0xb`, then the
+ * detach of attachment 0x1a and the first byte of the record's clear. It is
+ * pinned too, because a prologue alone says the address holds a function of
+ * this shape, and this says it is the one that unequips the quiver. */
+#define ADDR_UNEQUIP_SLOT11  (ADDR_UNEQUIP_CHARACTER_SLOT + 0xb8u)
+#define QUIVER_BODY_SLOT     11u
+static const unsigned char k_quiver_prologue[] = {
+    0x55, 0x8B, 0xEC,                   /* push ebp / mov ebp, esp */
+    0x53,                               /* push ebx */
+    0x8B, 0x5D, 0x08                    /* mov ebx, [ebp+8]: the body slot */
+};
+static const unsigned char k_quiver_slot11[] = {
+    0x83, 0xFB, 0x0B,                   /* cmp ebx, 0xb: the quiver's slot */
+    0x75, 0x1A,                         /* jne past the arm */
+    0x8B, 0x4E, 0x38,                   /* mov ecx, [esi+0x38]: the model */
+    0xBA, 0x1A, 0x00, 0x00, 0x00,       /* mov edx, 0x1a: attachment 26 */
+    0xE8, 0x56, 0x19, 0x00, 0x00,       /* call 0x47a380: detach it */
+    0x89                                /* the first byte of the record's clear */
+};
+
 /* ------------------------------------------------- the landing (asm) ***/
 
 /* The landings live in a page of their own: VirtualAlloc with execute rights,
@@ -683,6 +753,10 @@ static const unsigned char k_landing_forced[] = {
 #define STUB_PAGE_RECONCILE 64u
 #define STUB_PAGE_FORCED    128u
 #define STUB_PAGE_ACTIVE    (STUB_PAGE_FORCED + 64u * FORCED_SITES)
+/* The quiver's landing follows the predicate stub: it is the last thing the
+ * page holds, and the only one whose address the mode grammar does not name,
+ * because every rung that installs anything installs it. */
+#define STUB_PAGE_QUIVER    (STUB_PAGE_ACTIVE + STUB_ACTIVE_BYTES)
 
 /* The predicate stub, in the same page: the client's own "is this the unit you
  * control" is a thiscall (`this` in ecx, eax answers), so the landing page
@@ -696,6 +770,86 @@ static const unsigned char k_stub_active[] = {
 #define STUB_ACTIVE_BYTES   11u
 #define STUB_ACTIVE_SLOT_UNIT  2u
 #define STUB_ACTIVE_SLOT_JUMP  7u
+
+/* The quiver's landing, on its own page after the predicate stub: the only
+ * landing that stands at a function entry instead of a call site, and the only
+ * one that can answer the client with something other than the resumed call.
+ * Its shape, and why the stack reads work out: the hook is the five bytes of
+ * the function's first byte, so at the landing's first byte esp points at the
+ * return address the caller's call pushed, and the one argument -- the body
+ * slot -- sits four bytes above it. pushad and pushfd put esp 36 bytes below
+ * that, so the argument is [esp+0x28] and `this`, the component, is still in
+ * ecx: both go into globals of their own, then one zero-argument detour runs,
+ * then the registers come back exactly as the function's first byte saw them.
+ *
+ *     60                 pushad
+ *     9C                 pushfd
+ *     8B 44 24 28        mov  eax, [esp+0x28]   the body slot
+ *     89 05 <disp32>     mov  dword [g_quiver_slot], eax    slot BODY
+ *     89 0D <disp32>     mov  dword [g_quiver_comp], ecx    slot COMP
+ *     B8 <imm32>         mov  eax, <DetourQuiver>           slot DETOUR
+ *     FF D0              call eax
+ *     85 C0              test eax, eax           the answer, and tested here
+ *                        because popad restores eax: a test after the pop
+ *                        would read the caller's own register, which is what
+ *                        the first build of this landing did, and the skip
+ *                        went by the client's eax instead of the control
+ *     75 0E              jne  +14 -> the skip's pop and ret below
+ *     9D 61              popfd / popad           the stock run
+ *     <7 bytes>          the prologue the hook covered, copied here at
+ *                        install and checked against the client's own bytes
+ *     E9 <disp32>        jmp  <resume> = the function's +7    slot RESUME:
+ *                        the distance from the next instruction, not the
+ *                        address -- the push/ret landings carry an address
+ *                        in theirs, this one a displacement
+ *     9D 61              popfd / popad           the skip
+ *     C2 04 00           ret 4
+ *
+ * The answer decides the shape, and it is read where it is still the detour's
+ * answer, between the call and the first pop. The detour answers 0 for the
+ * stock unequip: the registers come back out of the window, the seven prologue
+ * bytes are replayed from the landing's own copy, and the jmp goes back into
+ * the function at 0x478967, which is exactly where the stock run would have
+ * been after those seven bytes, with the stack as the stock prologue would
+ * have left it. The detour answers 1 for the skip: the registers come back
+ * out of the window and the landing answers `ret 4` without touching the
+ * record or the attachment -- the same answer the stock function gives a slot
+ * with no record, and the same register state the popad restored -- so the
+ * quiver stays on. The two arguments are the only thing the function's own
+ * first seven bytes would have read, and the skip path does not need them:
+ * ret 4 pops the return address and the argument the way the stock `ret 4`
+ * does. Each path carries its own popfd/popad, so the two answers never mix
+ * the window's two halves. */
+static const unsigned char k_landing_quiver[] = {
+    0x60,                                           /* pushad */
+    0x9C,                                           /* pushfd */
+    0x8B, 0x44, 0x24, 0x28,                         /* mov eax, [esp+0x28] */
+    0x89, 0x05, 0x00, 0x00, 0x00, 0x00,             /* mov [g_quiver_slot], eax */
+    0x89, 0x0D, 0x00, 0x00, 0x00, 0x00,             /* mov [g_quiver_comp], ecx */
+    0xB8, 0x00, 0x00, 0x00, 0x00,                   /* mov eax, <detour>       */
+    0xFF, 0xD0,                                     /* call eax                */
+    0x85, 0xC0,                                     /* test eax, eax: the answer,
+                                                     * before any pop (popad
+                                                     * restores eax)            */
+    0x75, 0x0E,                                     /* jne +14: the skip below */
+    0x9D,                                           /* popfd  (the stock run)  */
+    0x61,                                           /* popad  (the stock run)  */
+    0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x08,       /* the copied prologue     */
+    0xE9, 0x00, 0x00, 0x00, 0x00,                   /* jmp <resume>            */
+    0x9D,                                           /* popfd  (the skip)       */
+    0x61,                                           /* popad  (the skip)       */
+    0xC2, 0x04, 0x00                                /* ret 4                   */
+};
+#define STUB_Q_BYTES         48u
+#define STUB_Q_SLOT_BODY     8u    /* the first mov's disp32: &g_quiver_slot   */
+#define STUB_Q_SLOT_COMP     14u   /* the second mov's disp32: &g_quiver_comp  */
+#define STUB_Q_SLOT_DETOUR   19u   /* the mov eax's imm32: DetourQuiver        */
+#define STUB_Q_SLOT_TEST     25u   /* 85 C0: test eax, eax, the detour's answer */
+#define STUB_Q_SLOT_JNE      27u   /* 75 d8: the branch to the skip's pop/ret  */
+#define STUB_Q_SLOT_PROLOGUE 31u   /* the seven bytes the hook covered         */
+#define STUB_Q_SLOT_RESUME   39u   /* the jmp's disp32: the distance from the
+                                      instruction after the jmp to
+                                      ADDR_UNEQUIP_RESUME                       */
 
 /* ------------------------------------------------------- runtime state ***/
 
@@ -735,6 +889,7 @@ static unsigned char *g_stub_watcher;   /* this run's landing for each site  */
 static unsigned char *g_stub_reconcile;
 static unsigned char *g_stub_forced[FORCED_SITES]; /* one copy each of the forced-state landing */
 static unsigned char *g_stub_active;    /* the predicate stub in the page */
+static unsigned char *g_stub_quiver;    /* the quiver's landing in the page */
 
 /* What the resumed call gets, one per site so the two cannot race each other
  * through one shared dword: the landing reads its own with `push [flag]` after
@@ -788,6 +943,12 @@ static int GroupWanted(char group)
  * site's flag. */
 static void DetourWatcher(void);
 static void DetourReconcile(void);
+/* The one detour that answers with a value: 1 skips the unequip the landing
+ * stands on, 0 runs it. The landing reads the answer out of eax after the
+ * popad window and branches on it, which is the only reason it is not a
+ * void like the others -- there is no flag to write, because the quiver's
+ * landing has nothing to resume into when the answer is yes. */
+static int DetourQuiver(void);
 static void DetourForced0(void);
 static void DetourForced1(void);
 static void DetourForced2(void);
@@ -816,6 +977,24 @@ static void (*const k_detour_forced[FORCED_SITES])(void) = {
  * needing the log's tail. */
 static volatile DWORD g_arg_unit;  /* the landing stores these two, then calls */
 static volatile DWORD g_arg_state;
+/* What the quiver's landing was last handed, for the same reason: the landing
+ * stores the body slot and the component before it calls DetourQuiver, and
+ * the detour reads them back -- the slot to test against QUIVER_BODY_SLOT and
+ * the component to name in a report. volatile because the stores are made by
+ * the landing's own machine code. */
+static volatile DWORD g_quiver_slot;
+static volatile DWORD g_quiver_comp;
+/* Whether the quiver is kept, and how many unequips the mod has kept while it
+ * was. g_quiver_keep is written by PollControls and read by DetourQuiver, both
+ * on the client's main thread, so no lock; it stays 0 until the sheatheQuiver
+ * control says 1, and the stats line's quiver= figure is g_quiver_kept. */
+static int g_quiver_keep;
+static DWORD g_quiver_kept;
+/* Whether the sheatheQuiver control has already failed to be read and said so:
+ * a run where the checkbox seems to do nothing needs this in its log to tell a
+ * broken read from a control that never moved, and once per launch is enough
+ * to say it -- a line per poll is a log no one can read. */
+static unsigned char g_quiver_read_failed;
 static volatile DWORD g_seen_unit;
 static volatile DWORD g_seen_state;
 /* The site's setter call, not a letter: twelve sites can be hooked now, and the
@@ -1071,11 +1250,13 @@ static int BuildStub(void)
     unsigned char want_w[STUB_LANDING_BYTES];
     unsigned char want_c[STUB_LANDING_BYTES];
     unsigned char want_f[FORCED_SITES][STUB_FORCED_BYTES];
+    unsigned char want_q[STUB_Q_BYTES];
     const unsigned char *pin;
     DWORD detour_addr;
     DWORD value;
     DWORD resume_w;
     DWORD resume_c;
+    DWORD resume_q;
     DWORD resume;
     long rel;
     unsigned k;
@@ -1093,6 +1274,7 @@ static int BuildStub(void)
     if (sizeof k_landing_watcher != STUB_LANDING_BYTES
         || sizeof k_landing_reconcile != STUB_LANDING_BYTES
         || sizeof k_landing_forced != STUB_FORCED_BYTES
+        || sizeof k_landing_quiver != STUB_Q_BYTES
         || sizeof k_stub_active != STUB_ACTIVE_BYTES) {
         LogMsg(STAMP " a landing table and its own _BYTES define disagree: refusing to patch");
         return 0;
@@ -1113,10 +1295,44 @@ static int BuildStub(void)
         || k_landing_forced[STUB_F_SLOT_UNIT - 1u] != 0x35u
         || k_landing_forced[STUB_F_SLOT_UNIT_REG - 1u] != 0x89u
         || k_landing_forced[STUB_F_SLOT_STATE - 1u] != 0x05u
-        || k_landing_forced[STUB_F_SLOT_STATE - 2u] != 0xC7u) {
+        || k_landing_forced[STUB_F_SLOT_STATE - 2u] != 0xC7u
+        || k_landing_quiver[STUB_Q_SLOT_DETOUR - 1u] != 0xB8u
+        || k_landing_quiver[STUB_Q_SLOT_RESUME - 1u] != 0xE9u
+        || k_landing_quiver[STUB_Q_SLOT_BODY - 1u] != 0x05u
+        || k_landing_quiver[STUB_Q_SLOT_COMP - 1u] != 0x0Du) {
         LogMsg(STAMP " a landing slot does not sit on a zeroed imm32 operand of its own"
                      " instruction: install would write an address into the middle of an"
                      " instruction");
+        return 0;
+    }
+    /* the quiver's landing replays the prologue it covers, so the table has to
+     * carry the client's own seven bytes in its slot; the detour's answer has
+     * to be tested between the call and the first pop, because popad restores
+     * eax and a test after the pop reads the caller's own register -- the bug
+     * the first build of this landing shipped with; and the jne that skips the
+     * unequip has to land on the skip's own popfd/popad/ret 4 at the table's
+     * end: a prologue that is not the client's would resume the function at
+     * bytes that are not the function's, and a jne that misses the skip would
+     * fall into the prologue replay. */
+    if (memcmp(k_landing_quiver + STUB_Q_SLOT_PROLOGUE, k_quiver_prologue,
+               sizeof k_quiver_prologue) != 0
+        || k_landing_quiver[STUB_Q_SLOT_TEST - 2u] != 0xFFu
+        || k_landing_quiver[STUB_Q_SLOT_TEST - 1u] != 0xD0u
+        || k_landing_quiver[STUB_Q_SLOT_TEST] != 0x85u
+        || k_landing_quiver[STUB_Q_SLOT_TEST + 1u] != 0xC0u
+        || k_landing_quiver[STUB_Q_SLOT_JNE] != 0x75u
+        || k_landing_quiver[STUB_Q_SLOT_JNE + 1u]
+             != (unsigned char)(STUB_Q_BYTES - 5u - STUB_Q_SLOT_JNE - 2u)
+        || k_landing_quiver[STUB_Q_BYTES - 5u] != 0x9Du
+        || k_landing_quiver[STUB_Q_BYTES - 4u] != 0x61u
+        || k_landing_quiver[STUB_Q_BYTES - 3u] != 0xC2u
+        || k_landing_quiver[STUB_Q_BYTES - 2u] != 0x04u
+        || k_landing_quiver[STUB_Q_BYTES - 1u] != 0x00u) {
+        LogMsg(STAMP " the quiver landing's prologue slot does not carry the"
+                     " client's seven prologue bytes, its test does not sit on"
+                     " the detour's answer before any pop, or its jne does not"
+                     " land on the skip's pop/ret at the table's end: refusing"
+                     " to patch");
         return 0;
     }
 
@@ -1274,6 +1490,32 @@ static int BuildStub(void)
         g_stub_forced[k] = page + STUB_PAGE_FORCED + 64u * k;
     }
 
+    /* the quiver's landing: laid down at every rung that builds anything,
+     * because it is the one hook the mode grammar has no letter for. It is
+     * assembled in a local copy like the others, its slots filled with this
+     * process's addresses and the resume with the client's own, and the
+     * prologue slot is not filled here at all: the table already carries the
+     * client's seven bytes, and the check above is what proves they are the
+     * client's. */
+    memcpy(want_q, k_landing_quiver, sizeof k_landing_quiver);
+    detour_addr = (DWORD)(size_t)DetourQuiver;
+    memcpy(want_q + STUB_Q_SLOT_DETOUR, &detour_addr, 4u);
+    value = (DWORD)(size_t)&g_quiver_slot;
+    memcpy(want_q + STUB_Q_SLOT_BODY, &value, 4u);
+    value = (DWORD)(size_t)&g_quiver_comp;
+    memcpy(want_q + STUB_Q_SLOT_COMP, &value, 4u);
+    /* the resume slot of this landing is the disp32 of an E9 jmp, not the
+     * absolute address the push/ret landings carry in theirs: the jmp measures
+     * from the instruction after it, so the slot holds the distance from just
+     * past the jmp to the function's +7. The predicate stub below computes its
+     * own jmp slot the same way. The first build stored the address here and
+     * the stock run jumped into whatever sat 4.5 MB past the landing page. */
+    rel = (long)((size_t)ADDR_UNEQUIP_RESUME
+                 - ((size_t)(page + STUB_PAGE_QUIVER + STUB_Q_SLOT_RESUME) + 4u));
+    memcpy(want_q + STUB_Q_SLOT_RESUME, &rel, 4u);
+    memcpy(page + STUB_PAGE_QUIVER, want_q, sizeof k_landing_quiver);
+    g_stub_quiver = page + STUB_PAGE_QUIVER;
+
     /* the predicate stub: its jmp slot is a displacement from where it sits, so
      * it is the only slot here that is not an absolute address */
     memcpy(page + STUB_PAGE_ACTIVE, k_stub_active, sizeof k_stub_active);
@@ -1296,7 +1538,9 @@ static int BuildStub(void)
                    sizeof k_landing_watcher) != 0)
         || (g_want_reconcile
             && memcmp(page + STUB_PAGE_RECONCILE, want_c,
-                      sizeof k_landing_reconcile) != 0)) {
+                      sizeof k_landing_reconcile) != 0)
+        || memcmp(page + STUB_PAGE_QUIVER, want_q,
+                  sizeof k_landing_quiver) != 0) {
         LogMsg(STAMP " a landing in the page is not what was laid down: refusing to hook a page that does not hold its own landings");
         return 0;
     }
@@ -1319,12 +1563,17 @@ static int BuildStub(void)
      * page can say it does */
     resume_w = 0u;
     resume_c = 0u;
+    resume_q = 0u;
     if (g_want_watcher)
         memcpy(&resume_w, (const void *)(g_stub_watcher + STUB_W_SLOT_RESUME), 4u);
     if (g_want_reconcile)
         memcpy(&resume_c, (const void *)(g_stub_reconcile + STUB_C_SLOT_RESUME), 4u);
+    memcpy(&resume_q, (const void *)(g_stub_quiver + STUB_Q_SLOT_RESUME), 4u);
     if ((g_want_watcher && resume_w != (DWORD)(ADDR_WATCHER_SITE - 2u))
-        || (g_want_reconcile && resume_c != (DWORD)(ADDR_RECONCILE_SITE - 2u))) {
+        || (g_want_reconcile && resume_c != (DWORD)(ADDR_RECONCILE_SITE - 2u))
+        || resume_q != (DWORD)((size_t)ADDR_UNEQUIP_RESUME
+                               - ((size_t)(g_stub_quiver + STUB_Q_SLOT_RESUME)
+                                  + 4u))) {
         LogMsg(STAMP " a landing does not resume at the two bytes its hook left intact: refusing to hook it");
         return 0;
     }
@@ -1356,12 +1605,13 @@ static int BuildStub(void)
     snprintf(msg, sizeof msg,
              "the landings are in a page at %#x of %#x bytes: %u for the watcher,"
              " %u for the reconcile's fallback, %u each for the %u forced-state"
-             " sites 64 apart, and the predicate stub at %#x tail-calls the"
-             " client's IsActivePlayerUnit at %#x",
+             " sites 64 apart, %u for the quiver's unequip, and the predicate"
+             " stub at %#x tail-calls the client's IsActivePlayerUnit at %#x",
              (unsigned)(size_t)g_page, 0x1000u,
              (unsigned)sizeof k_landing_watcher,
              (unsigned)sizeof k_landing_reconcile,
              (unsigned)sizeof k_landing_forced, (unsigned)FORCED_SITES,
+             (unsigned)sizeof k_landing_quiver,
              (unsigned)(size_t)g_stub_active,
              (unsigned)ADDR_IS_ACTIVE_PLAYER_UNIT);
     LogMsg(msg);
@@ -1381,6 +1631,24 @@ static int BuildStub(void)
                        STUB_F_SLOT_FLAG, STUB_F_SLOT_RESUME,
                        (unsigned)sizeof k_landing_forced);
         }
+        {
+            /* the quiver landing has no flag to read: its answer is the detour's
+             * own return value, so the line names the two globals it stores and
+             * the two answers it can give instead of a flag slot. */
+            DWORD q_detour = 0u;
+            DWORD q_resume = 0u;
+            memcpy(&q_detour, (const void *)(g_stub_quiver + STUB_Q_SLOT_DETOUR), 4u);
+            memcpy(&q_resume, (const void *)(g_stub_quiver + STUB_Q_SLOT_RESUME), 4u);
+            snprintf(msg, sizeof msg,
+                     "the quiver landing is %u bytes at %#x, calls the detour at"
+                     " %#x, stores the body slot and the component, replays the"
+                     " seven prologue bytes and resumes at %#x or answers ret 4",
+                     (unsigned)sizeof k_landing_quiver,
+                     (unsigned)(size_t)g_stub_quiver, (unsigned)q_detour,
+                     (unsigned)(g_stub_quiver + STUB_Q_SLOT_RESUME + 4u
+                                + (int)q_resume));
+            LogMsg(msg);
+        }
         if (g_want_watcher)
             LogHex("the watcher landing's bytes", g_stub_watcher,
                    (unsigned)sizeof k_landing_watcher);
@@ -1393,6 +1661,8 @@ static int BuildStub(void)
             LogHex(g_forced_name[k], g_stub_forced[k],
                    (unsigned)sizeof k_landing_forced);
         }
+        LogHex("the quiver landing's bytes", g_stub_quiver,
+               (unsigned)sizeof k_landing_quiver);
         LogHex("the predicate stub's bytes", g_stub_active,
                (unsigned)sizeof k_stub_active);
     }
@@ -1579,6 +1849,70 @@ static int PatchHook(DWORD hook_at, DWORD site, const unsigned char *pin,
                  " resumes at %#x and lets the client's own call at %#x run",
                  (unsigned)hook_at, (unsigned)(size_t)landing,
                  (unsigned)(size_t)(site - 2u), (unsigned)call_at);
+        LogMsg(msg);
+    }
+    return 1;
+}
+
+/* The quiver's hook, which is not a call-site hook: it stands at the function's
+ * own first byte, so there is no lead, no resume-before-call and no site to
+ * name -- the pin is the function's prologue, checked again here at the moment
+ * of the store for the same reason PatchHook checks the site's pin twice, and
+ * the landing is the copy BuildStub laid down, which replays the seven prologue
+ * bytes the five-byte store covers and either resumes inside the function at
+ * its +7 or answers ret 4 for the skipped unequip. The store itself is the
+ * same discipline: the page the function sits in is asked to become writable,
+ * the five bytes are written, the instruction cache is flushed, the read-back
+ * proves the store landed, and a page that refuses leaves the client exactly
+ * as it was. */
+static int PatchQuiverHook(void)
+{
+    unsigned char *at;
+    unsigned char *page_base;
+    unsigned char patched[8];
+    DWORD old_protect;
+    long rel;
+    int perms;
+    char msg[256];
+
+    at = (unsigned char *)(size_t)ADDR_UNEQUIP_CHARACTER_SLOT;
+    if (memcmp((const void *)(size_t)ADDR_UNEQUIP_CHARACTER_SLOT,
+               k_quiver_prologue, sizeof k_quiver_prologue) != 0) {
+        snprintf(msg, sizeof msg,
+                 "the %u bytes at %#x are not the pinned prologue of the"
+                 " function that unequips a body slot: refusing to patch this"
+                 " client",
+                 (unsigned)sizeof k_quiver_prologue,
+                 (unsigned)ADDR_UNEQUIP_CHARACTER_SLOT);
+        LogMsg(msg);
+        return 0;
+    }
+    if (!g_stub_quiver) {
+        LogMsg(STAMP " the quiver landing was not laid down, so this hook has nothing to jump to: refusing to patch");
+        return 0;
+    }
+    rel = (long)((size_t)g_stub_quiver - ((size_t)at + 5u));
+    page_base = (unsigned char *)((size_t)at & ~(size_t)0xFFFu);
+    perms = VirtualProtect(page_base, 0x1000u, 0x00000040u, (LPDWORD)&old_protect);
+    patched[0] = 0xE9; /* jmp rel32 */
+    memcpy(patched + 1, &rel, 4);
+    memcpy(at, patched, 5);
+    FlushInstructionCache(GetCurrentProcess(), at, 5);
+    if (memcmp(at, patched, 5) != 0) {
+        LogMsg(STAMP " the 5-byte landing store did not land (write-protected code page): refusing to run half-patched");
+        VirtualProtect(page_base, 0x1000u, old_protect, (LPDWORD)&old_protect);
+        return 0;
+    }
+    if (perms)
+        VirtualProtect(page_base, 0x1000u, old_protect, (LPDWORD)&old_protect);
+    if (g_verbose) {
+        snprintf(msg, sizeof msg,
+                 "hooked: the quiver's unequip at %#x jumps to the landing at"
+                 " %#x, which replays the seven prologue bytes and resumes at"
+                 " %#x, or answers ret 4 when the detour keeps the quiver",
+                 (unsigned)ADDR_UNEQUIP_CHARACTER_SLOT,
+                 (unsigned)(size_t)g_stub_quiver,
+                 (unsigned)ADDR_UNEQUIP_RESUME);
         LogMsg(msg);
     }
     return 1;
@@ -1868,7 +2202,8 @@ static const char *const k_cvar_names[] = {
     "sheatheAnim",     /* 1 animates, 0 keeps the stock at-once change */
     "sheatheUnits",    /* the mode file's unit grammar, and nothing else */
     "sheatheStats",    /* written by the mod, read by the addon */
-    "sheatheNote"      /* one short line the mod leaves for the chat */
+    "sheatheNote",     /* one short line the mod leaves for the chat */
+    "sheatheQuiver"    /* 1 keeps the quiver on, 0 lets the stock client hide it */
 };
 #define CVAR_COUNT ((unsigned)(sizeof k_cvar_names / sizeof k_cvar_names[0]))
 #define CVAR_LOADED  0u
@@ -1876,6 +2211,7 @@ static const char *const k_cvar_names[] = {
 #define CVAR_UNITS   2u
 #define CVAR_STATS   3u
 #define CVAR_NOTE    4u
+#define CVAR_QUIVER  5u
 
 /* How the two pinned functions are actually called, which is not how C calls
  * them. Their own first instructions say it: CVar Lookup at 0x63dec0 is
@@ -1938,6 +2274,7 @@ static DWORD g_cvar[CVAR_COUNT];
 static DWORD g_cvar_lua_since;         /* the tick the client's Lua first answered at */
 static char g_cvar_last_anim[CVAR_VALUE_BYTES];
 static char g_cvar_last_units[CVAR_VALUE_BYTES];
+static char g_cvar_last_quiver[CVAR_VALUE_BYTES];
 static DWORD g_note_seq;
 static char g_stats_text[CVAR_STATS_BYTES + 1u];
 static char g_note_text[CVAR_NOTE_BYTES + 1u];
@@ -2144,6 +2481,8 @@ static void RegisterCVars(void)
                 dflt = g_stats_text;
             else if (i == CVAR_NOTE)
                 dflt = g_note_text;
+            else if (i == CVAR_QUIVER)
+                dflt = "0";
             else
                 dflt = "1";
             cv = reg(k_cvar_names[i], NULL, 0u, dflt, NULL, (DWORD)CVAR_CATEGORY,
@@ -2246,9 +2585,11 @@ static void WriteStats(void)
     SiteLetters(hooks, sizeof hooks, 0);
     SiteLetters(flags, sizeof flags, 1);
     snprintf(line, sizeof line,
-             "mode=%c;hooks=%s;anim=%d;units=%s;visits=%d;refused=%d,%d,%d,%d,%d;"
+             "mode=%c;hooks=%s;anim=%d;quiver=%d;units=%s;visits=%d;"
+             "refused=%d,%d,%d,%d,%d;"
              "different=%d;flags=%s;lua=%d;page=%x;controls=%d",
-             g_mode, hooks, g_anim_allowed, units, (int)g_visits,
+             g_mode, hooks, g_anim_allowed, (int)g_quiver_kept, units,
+             (int)g_visits,
              (int)g_refused_kind, (int)g_refused_class, (int)g_refused_limit,
              (int)g_refused_dir, (int)g_refused_alive,
              (int)g_animated_n, flags,
@@ -2312,6 +2653,30 @@ static void PollControls(void)
             g_anim_allowed = 0;
             WriteNote("the sheatheAnim control kept the stock at-once change");
         }
+    }
+
+    /* the quiver control, read on the same timing as the rest: a slot-11
+     * unequip is a sheathe change too, so DetourQuiver polls here and the
+     * checkbox takes effect at the next one. The cache starts empty, so the
+     * first poll writes its note whatever the value is -- the same thing the
+     * sheatheAnim branch above does -- and the default is 0, which is the
+     * stock hide. */
+    if (CvarText(CVAR_QUIVER, text, sizeof text)) {
+        if (text[0] == '1' && strcmp(text, g_cvar_last_quiver) != 0) {
+            g_cvar_last_quiver[0] = '1';
+            g_quiver_keep = 1;
+            WriteNote("the sheatheQuiver control keeps the quiver on the body");
+        } else if (text[0] == '0' && strcmp(text, g_cvar_last_quiver) != 0) {
+            g_cvar_last_quiver[0] = '0';
+            g_quiver_keep = 0;
+            WriteNote("the sheatheQuiver control let the stock client hide the quiver");
+        }
+    } else if (!g_quiver_read_failed) {
+        g_quiver_read_failed = 1u;
+        LogMsg(STAMP " controls: the sheatheQuiver control could not be read"
+                     " this poll -- the client's CVar value did not answer the"
+                     " guarded read -- so this run keeps the last value it saw"
+                     " and the checkbox cannot change it; logged once per launch");
     }
 
     if (CvarText(CVAR_UNITS, text, sizeof text)) {
@@ -2632,6 +2997,43 @@ static void DetourForced9(void)
     DecideForced(9u);
 }
 
+/* The quiver's detour, and the only one with an answer: 1 skips the unequip
+ * the landing stands on, 0 runs it. It takes nothing like the others -- the
+ * body slot and the component went into g_quiver_slot and g_quiver_comp
+ * before the call -- and the slot test comes first so the control is only
+ * polled at the unequips that can hide a quiver, which are sheathe changes
+ * too: the same timing as Decide. Rung s keeps the stock hide, exactly as
+ * Decide keeps the stock flag there, and g_ready keeps the stock until every
+ * hook of the run is installed. The count is what the stats line's quiver=
+ * reads: how many unequips the mod has kept since this install. */
+static int DetourQuiver(void)
+{
+    if (g_quiver_slot != QUIVER_BODY_SLOT)
+        return 0;
+    PollControls();
+    if (!g_ready)
+        return 0;
+    if (g_mode == 's')
+        return 0;
+    if (!g_quiver_keep)
+        return 0;
+    g_quiver_kept++;
+    /* the first few refuses, so a run whose checkbox is supposed to decide
+     * has its own answer in the log: each line is one unequip the mod
+     * refused, and a run where the control decides shows these and no more
+     * while a run where it does nothing shows them whether or not it was
+     * ticked -- which is how the two are told apart from one launch */
+    if (g_quiver_kept <= 8u) {
+        char msg[160];
+        snprintf(msg, sizeof msg,
+                 "quiver: unequip of slot %u refused, the stock hide skipped"
+                 " (keep #%u since install, the control read as on)",
+                 (unsigned)g_quiver_slot, (unsigned)g_quiver_kept);
+        LogMsg(msg);
+    }
+    return 1;
+}
+
 /* ------------------------------------------------- the exception instrument */
 
 /* A launch that dies inside the animation path dies in a thread that has
@@ -2898,6 +3300,21 @@ static int CheckPins(void)
         LogMsg(STAMP " the reconcile's call site is not the pinned pushes: the hook would sit on the wrong instruction, and nothing is installed");
         return 0;
     }
+    /* the quiver's function and its slot-11 arm: the prologue says the address
+     * holds a function of this shape, and the arm -- cmp ebx, 0xb, the detach
+     * of attachment 0x1a and the first byte of the record's clear -- says it is
+     * the one that unequips the quiver. A client with the prologue but a
+     * different arm is a build this mod was not written for. */
+    if (memcmp((const void *)(size_t)ADDR_UNEQUIP_CHARACTER_SLOT,
+               k_quiver_prologue, sizeof k_quiver_prologue) != 0) {
+        LogMsg(STAMP " the quiver's unequip prologue is not what this client has: the mod's addresses are for another build, and nothing is installed");
+        return 0;
+    }
+    if (memcmp((const void *)(size_t)ADDR_UNEQUIP_SLOT11,
+               k_quiver_slot11, sizeof k_quiver_slot11) != 0) {
+        LogMsg(STAMP " the quiver's slot-11 arm is not what this client has: the address is not the unequip of the quiver, and nothing is installed");
+        return 0;
+    }
     /* the forced-state sites: ten of them across four functions, in four
      * pinned windows, so a client that has the two prologues but different
      * pushes at any of the ten is a build the mod was not written for and its
@@ -3020,6 +3437,33 @@ static void LogInstallLine(const char *note)
              (unsigned)ADDR_SET_SHEATHE_STATE, (unsigned)ADDR_TOGGLE_SHEATHE,
              note);
     LogMsg(msg);
+    /* the quiver's hook in a line of its own at every rung: it is the one
+     * hook the mode grammar has no letter for, and on the rungs that install
+     * it the line has to say that the sheatheQuiver control, not the mode
+     * file, decides what it does. Rung n installs nothing, and rung s
+     * installs the hook but keeps the stock hide whatever the control says --
+     * DetourQuiver answers 0 before it reads the control there -- so the line
+     * says which of the three it is rather than claiming a hook the rung did
+     * not install or a decision the rung does not make. */
+    if (g_mode == 'n')
+        snprintf(msg, sizeof msg,
+                 "installed: the quiver's unequip, UnequipCharacterSlot at %#x,"
+                 " is pinned but not hooked at rung n, and the sheatheQuiver"
+                 " control is not read",
+                 (unsigned)ADDR_UNEQUIP_CHARACTER_SLOT);
+    else if (g_mode == 's')
+        snprintf(msg, sizeof msg,
+                 "installed: the quiver's unequip, UnequipCharacterSlot at %#x,"
+                 " is hooked at its own first byte, but rung s keeps the stock"
+                 " hide of the quiver whatever the sheatheQuiver control says",
+                 (unsigned)ADDR_UNEQUIP_CHARACTER_SLOT);
+    else
+        snprintf(msg, sizeof msg,
+                 "installed: the quiver's unequip, UnequipCharacterSlot at %#x, is"
+                 " hooked at its own first byte; the sheatheQuiver control decides"
+                 " whether the stock hide of the quiver runs",
+                 (unsigned)ADDR_UNEQUIP_CHARACTER_SLOT);
+    LogMsg(msg);
     /* the forced-state sites in lines of their own: ten addresses do not belong
      * in one sentence, and a hook address that is the site's first push is only
      * useful against a disassembler once it is next to the site it stands on.
@@ -3121,6 +3565,13 @@ DWORD Load(void)
             LogMsg(msg);
             return 1;
         }
+    }
+    /* the quiver's hook last: it is the one hook with no site letter and no
+     * direction of its own, and a run that refuses here has refused after
+     * every sheathe hook is in, which the log above then says in order. */
+    if (!PatchQuiverHook()) {
+        LogMsg(STAMP " the quiver's hook did not install: refusing to run half-patched");
+        return 1;
     }
     g_ready = 1;
     InstallHandler();

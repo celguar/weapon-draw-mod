@@ -2,10 +2,10 @@
 --
 -- A 1.12 addon has one way to talk to a .dll: the CVar. weapondraw.dll registers
 -- its own CVars (sheatheLoaded, sheatheAnim, sheatheUnits, sheatheStats,
--- sheatheNote) with the client's own Register at 0x63db90 about a second after
--- the client's Lua comes up, so this file can ask whether the mod is there at
--- all: GetCVar of a name the client never registered raises a Lua error, which
--- is what HasCVar below catches, and it is what makes the game's Defaults
+-- sheatheNote, sheatheQuiver) with the client's own Register at 0x63db90 about a
+-- second after the client's Lua comes up, so this file can ask whether the mod is
+-- there at all: GetCVar of a name the client never registered raises a Lua error,
+-- which is what HasCVar below catches, and it is what makes the game's Defaults
 -- button answer with the mod's own values. The other half of this contract is
 -- the header of the in-game control channel in src/mod.c.
 --
@@ -23,9 +23,9 @@ end
 -- The debug switch, /weapondraw debug. With it on, the mod's notes come into
 -- chat as they are written, the window's sent/in-use line answers, and the
 -- watch carries its explanation; with it off, chat keeps the answers to
--- commands and the window keeps its two drop-downs. A session's switch: the
--- note channel is only ever one line deep, so leaving it undrained loses
--- nothing but the telling.
+-- commands and the window keeps its drop-downs and its checkbox. A session's
+-- switch: the note channel is only ever one line deep, so leaving it undrained
+-- loses nothing but the telling.
 local debugMode = false;
 
 -- pcall, because GetCVar of a CVar that was never registered is an error.
@@ -72,9 +72,9 @@ end
 -- ---- what the DLL writes in sheatheStats --------------------------------------------------
 --
 -- One padded line of name=value; pairs, rewritten at every poll:
---   mode=a;hooks=wct1t2t3t4t5o1o2o3o4o5;anim=1;units=player kinds, any class, no
---   cap, both directions, any health;visits=17;refused=0,0,0,0,0;different=9;
---   flags=t1t4;lua=1;page=31c0000;controls=1
+--   mode=a;hooks=wct1t2t3t4t5o1o2o3o4o5;anim=1;quiver=0;units=player kinds, any
+--   class, no cap, both directions, any health;visits=17;refused=0,0,0,0,0;
+--   different=9;flags=t1t4;lua=1;page=31c0000;controls=1
 -- mode is the rung, hooks which sites installed as their letters -- w the watcher
 -- of the server's sheathe byte, c the animation reconcile's fallback, t1..t5 the
 -- reconcile's five forced-state sites, which the requested animation's weapon
@@ -95,7 +95,10 @@ end
 -- whether the client's Lua was up when the CVars were registered, page the
 -- landing page the install named, and controls 1 when the mod registered its
 -- controls and 0 when the mode file's q asked for none, which is the figure that
--- says whether a run even had a way to be told anything.
+-- says whether a run even had a way to be told anything. quiver is the odd one
+-- out: not a state but a tally, how many unequips the mod has kept since the
+-- install -- the quiver or ammo pouch the stock client takes off the body when
+-- the weapons go back -- which stays 0 while the sheatheQuiver control says 0.
 
 local function StatsParse(raw)
 	local v = {};
@@ -141,12 +144,12 @@ local function StatsSay()
 	end
 	-- one line each in the chat frame, so the readout is in three
 	Say("mode " .. G(v, "mode") .. ", hooks " .. G(v, "hooks") .. ", anim " .. G(v, "anim") .. ", units " .. G(v, "units") .. ".");
-	Say("landings ran " .. G(v, "visits") .. ", refused kind/class/cap/direction/dead " .. G(v, "refused") .. ", different units " .. G(v, "different") .. ".");
+	Say("landings ran " .. G(v, "visits") .. ", quiver unequips kept " .. G(v, "quiver") .. ", refused kind/class/cap/direction/dead " .. G(v, "refused") .. ", different units " .. G(v, "different") .. ".");
 	Say("the sites whose resumed calls were last handed the animation, in the same letters as hooks, are " .. G(v, "flags") .. " (a dash is none, and a site never visited since the install is not in the list).");
 	Say("controls " .. G(v, "controls") .. " (1 is the in-game controls exist, 0 the mode file asked for none).");
 end
 
--- ---- the two controls ----------------------------------------------------------------------
+-- ---- the controls ----------------------------------------------------------------------
 
 local function AnimSet(on)
 	if not HasCVar("sheatheAnim") then
@@ -158,6 +161,23 @@ local function AnimSet(on)
 	-- lines: the frame keeps one line per AddMessage
 	Say("sheatheAnim is " .. (on and "1: the flag changes and the client's own animation path runs" or "0: the stock at-once change is kept"));
 	Say("It takes effect at the next sheathe change, and the log and the flags figure both answer whether it did.");
+end
+
+-- The quiver's control, and the only one that is a plain yes-or-no: no grammar
+-- letter, no window drop-down, just the sheatheQuiver CVar and the window's
+-- checkbox. The stock client takes the quiver or ammo pouch off the body
+-- whenever the weapons go back; with the control on the mod refuses that
+-- unequip and the pouch stays on. It is read like every other control, at the
+-- next sheathe change, and the stats' quiver figure counts the unequips kept
+-- since the install.
+local function QuiverSet(on)
+	if not HasCVar("sheatheQuiver") then
+		Say("no sheatheQuiver control: the mod is not loaded or its control channel refused, so the stock unequip of the quiver stands.");
+		return;
+	end
+	SetCVar("sheatheQuiver", on and "1" or "0");
+	Say("the quiver is " .. (on and "kept on: the stock unequip of the quiver or ammo pouch on a weapon change is refused" or "taken off as stock: the client unequips it whenever the weapons go back"));
+	Say("It takes effect at the next sheathe change, and the stats' quiver figure counts the unequips kept since the install.");
 end
 
 -- ---- the grammar record, and the string it stands for ---------------------------------
@@ -292,15 +312,17 @@ end
 
 -- ---- the Weapon Draw window ---------------------------------------------------------------------
 --
--- /weapondraw opens this window: the mod's two questions, each answered by one
--- drop-down of choices instead of a box of checkboxes. A drop-down cannot show
--- two choices ticked at once, which is what the old boxes did when a section
--- was clicked twice and read as broken; one choice per drop-down is the radio
--- behaviour the boxes were meant to have. The shape is the sibling addon's
--- window (ComfyAtmosphereWindow in comfyatmosphere): a dialog frame with the
--- dialog's own background, the border on a frame of its own above the
--- controls, the title in the dialog's header, a close X, a button at the
--- bottom, and the name in UISpecialFrames so Escape closes it.
+-- /weapondraw opens this window: the mod's questions. The first two, when to
+-- animate and what units, are each answered by one drop-down of choices instead
+-- of a box of checkboxes: a drop-down cannot show two choices ticked at once,
+-- which is what the old boxes did when a section was clicked twice and read as
+-- broken; one choice per drop-down is the radio behaviour the boxes were meant
+-- to have. The third, the quiver, is a plain yes-or-no and gets the one
+-- checkbox it is. The shape is the sibling addon's window
+-- (ComfyAtmosphereWindow in comfyatmosphere): a dialog frame with the dialog's
+-- own background, the border on a frame of its own above the controls, the
+-- title in the dialog's header, a close X, a button at the bottom, and the name
+-- in UISpecialFrames so Escape closes it.
 --
 -- Section one, when to animate, is the sheatheAnim control and the direction
 -- letter of sheatheUnits in one choice: never is anim 0, weapon draw is anim 1
@@ -309,17 +331,21 @@ end
 -- for the player units the client does not control -- the shipping set, and
 -- the active player is left to the client's own toggle whatever the letter --
 -- p for every kind with a body model, k for the ones whose player bit is
--- clear. Everything else the grammar carries -- the class list, the cap, the
--- health condition -- is untouched by these two, and every change re-sends
--- the whole string, the same rule the chat commands keep.
+-- clear. Section three, the quiver, is the sheatheQuiver control alone: one
+-- checkbox, kept on or taken off as stock, and the only control here that is
+-- not a letter of the grammar. Everything else the grammar carries -- the class
+-- list, the cap, the health condition -- is untouched by these sections, and
+-- every change to the grammar re-sends the whole string, the same rule the chat
+-- commands keep.
 --
--- The line under the drop-downs answers what was sent and what the DLL says it
+-- The line under the controls answers what was sent and what the DLL says it
 -- is using; the two differ until the next sheathe change, which is the mod's
 -- one limit, and the hint names it.
 
 local window = nil;
 local winWhen = nil;
 local winUnits = nil;
+local winQuiver = nil;
 local winState = nil;
 
 -- The window is wide enough for the drop-downs to sit clear of the border's
@@ -330,7 +356,7 @@ local winState = nil;
 -- arrow reaches past it -- so the window is wider than both, and the arrow
 -- ends inside the border with room to spare.
 local WIN_WIDTH = 352;
-local WIN_HEIGHT = 288;
+local WIN_HEIGHT = 312;
 local WIN_X = 26;
 local WIN_DD = 248;
 
@@ -516,6 +542,12 @@ local function WindowRefresh()
 	if winUnits then
 		UIDropDownMenu_SetText(ChoiceLabel(UNITS_CHOICES, UnitsCurrent()), winUnits);
 	end
+	if winQuiver then
+		-- the tick answers what the CVar says, so a change made in chat or by
+		-- hand between shows is what the window shows rather than what it last
+		-- sent itself; a CVar that is not there reads as unticked
+		winQuiver:SetChecked(Get("sheatheQuiver") == "1");
+	end
 	WindowSayState();
 end
 
@@ -596,16 +628,43 @@ local function WindowBuild()
 	winUnits:SetScript("OnEnter", DDTooltip(UNITS_CHOICES, UnitsCurrent));
 	winUnits:SetScript("OnLeave", GameTooltip_Hide);
 
-	-- The hint and the line that answers, under the drop-downs
+	-- Section three: the quiver, the one control that is not a letter of the
+	-- grammar. A checkbox of its own, built the way the sibling's options carry
+	-- theirs: the box, its text, and the click that sends the CVar. This client
+	-- toggles the checked flag before it runs the click (systems/ui/button.md in
+	-- benilla-re), so OnClick reads the state the tick is about to answer with
+	-- out of this:GetChecked(); with no CVar to send to the tick goes back and
+	-- QuiverSet says why.
+	winQuiver = CreateFrame("CheckButton", "SheatheTestQuiverBox", f, "UICheckButtonTemplate");
+	winQuiver:SetWidth(26);
+	winQuiver:SetHeight(26);
+	winQuiver:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -156);
+	getglobal(winQuiver:GetName() .. "Text"):SetText("Keep the quiver and ammo pouch on");
+	winQuiver:SetScript("OnEnter", function()
+		GameTooltip:SetOwner(this, "ANCHOR_RIGHT");
+		GameTooltip:SetText("Quiver and ammo pouch", 1, 1, 1);
+		GameTooltip:AddLine("Ticked: the mod refuses the stock unequip of the quiver or ammo pouch when the weapons go back, and it stays on the body. Unticked: the stock client hides it.", 1, 1, 1, 1);
+		GameTooltip:AddLine("It takes effect at the next sheathe change, and the stats' quiver figure counts the unequips kept since.", 0.7, 0.7, 0.7, 1);
+		GameTooltip:Show();
+	end);
+	winQuiver:SetScript("OnLeave", GameTooltip_Hide);
+	winQuiver:SetScript("OnClick", function()
+		if not HasCVar("sheatheQuiver") then
+			this:SetChecked(false);
+		end
+		QuiverSet(this:GetChecked());
+	end);
+
+	-- The hint and the line that answers, under the checkbox
 	local hint = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall");
-	hint:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -172);
+	hint:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -196);
 	hint:SetWidth(WIN_WIDTH - WIN_X * 2);
 	hint:SetJustifyH("LEFT");
 	hint:SetTextColor(0.7, 0.7, 0.7, 1);
 	hint:SetText("A choice takes effect at the next sheathe change, which is when the mod reads its controls.");
 
 	winState = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall");
-	winState:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -204);
+	winState:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -228);
 	winState:SetWidth(WIN_WIDTH - WIN_X * 2);
 	winState:SetJustifyH("LEFT");
 
@@ -765,7 +824,7 @@ end);
 -- ---- the on-screen readout -------------------------------------------------------------------
 
 local statsFrame = nil;
-local STATS_ROWS = 9;
+local STATS_ROWS = 10;
 
 local function StatsBuild()
 	local f = CreateFrame("Frame", "SheatheTestStats", UIParent);
@@ -813,6 +872,7 @@ local function StatsBuild()
 				{ "flag allowed to change", v.anim },
 				{ "units in use", v.units },
 				{ "landings ran", v.visits },
+				{ "quiver unequips kept", v.quiver },
 				{ "refused kind, class, cap, direction, dead", v.refused },
 				{ "different units animated", v.different },
 				{ "instant the sites gave", v.flags },
@@ -866,7 +926,7 @@ end
 -- ---- the probe -----------------------------------------------------------------------------
 
 local function ProbeSay()
-	local names = { "sheatheLoaded", "sheatheAnim", "sheatheUnits", "sheatheStats", "sheatheNote" };
+	local names = { "sheatheLoaded", "sheatheAnim", "sheatheUnits", "sheatheStats", "sheatheNote", "sheatheQuiver" };
 	local have = 0;
 	for i = 1, table.getn(names) do
 		if HasCVar(names[i]) then
@@ -874,13 +934,13 @@ local function ProbeSay()
 		end
 	end
 	if have == 0 then
-		Say("none of the mod's five CVars exist: either weapondraw.dll is not loaded (a loader that never calls its Load leaves no log line at all)");
+		Say("none of the mod's six CVars exist: either weapondraw.dll is not loaded (a loader that never calls its Load leaves no log line at all)");
 		Say("or the client's CVar Lookup and Register were not where this WoW.exe keeps them, which the log names.");
 		Say("With no channel, the mode file is the whole setting, and the addon's controls do nothing.");
 		return;
 	end
-	Say("the mod's channel is there: " .. have .. " of 5 CVars registered, which means the DLL found the client's Register");
-	Say("and its Lua had been up a second when it registered them. Fewer than 5 names which one the client refused, in the log.");
+	Say("the mod's channel is there: " .. have .. " of 6 CVars registered, which means the DLL found the client's Register");
+	Say("and its Lua had been up a second when it registered them. Fewer than 6 names which one the client refused, in the log.");
 	StatsSay();
 end
 
@@ -909,6 +969,7 @@ local function Run(msg)
 		Say("h skip a unit at or below 0 health. q is not one of these, and neither are the site letters w, c, t: which sites get hooked is" ..
 			 " decided at load, so t, the three stow sites, comes only from weapondraw-mod.mode.");
 		Say("/weapondraw when both|draw|stow and /weapondraw dead on|off: the window's questions from the chat frame.");
+		Say("/weapondraw quiver on|off: the window's checkbox: on keeps the quiver or ammo pouch on the body when the weapons go back, off lets the stock client hide it.");
 		Say("/weapondraw reset: the mode file's selection. /weapondraw note: the mod's last note now. /weapondraw debug: the mod's notes," ..
 			 " the window's sent/in-use line and the watch's explanation in chat.");
 		Say("A control takes effect at the next sheathe change, so /weapondraw watch is how you see one. /sheathe is the old name: it answers the same.");
@@ -956,6 +1017,17 @@ local function Run(msg)
 		WhenSayDead(how ~= "off");
 		return;
 	end
+	local _, _, quiver = string.find(command, "^quiver%s*(%a*)$");
+	if quiver then
+		if quiver == "on" then
+			QuiverSet(true);
+		elseif quiver == "off" then
+			QuiverSet(false);
+		else
+			Say("/weapondraw quiver takes on or off: on keeps the quiver or ammo pouch on the body, off lets the stock client hide it.");
+		end
+		return;
+	end
 	if command == "when" then
 		WindowToggle();
 		return;
@@ -965,7 +1037,7 @@ local function Run(msg)
 		UnitsSet(units);
 		return;
 	end
-	Say("not a /weapondraw command: try probe, stats, when, watch, on, off, units, dead, reset, note, debug.");
+	Say("not a /weapondraw command: try probe, stats, when, watch, on, off, units, dead, quiver, reset, note, debug.");
 end
 
 SlashCmdList["WEAPONDRAW"] = function(msg)
@@ -996,3 +1068,5 @@ BINDING_NAME_SHEATHETEST_WHENSTOW     = "Direction: only the sheathe";
 BINDING_NAME_SHEATHETEST_WHENBOTH     = "Direction: both ways";
 BINDING_NAME_SHEATHETEST_DEAD         = "Skip units at 0 health";
 BINDING_NAME_SHEATHETEST_ALIVE        = "Animate whatever the health is";
+BINDING_NAME_SHEATHETEST_QUIVERON     = "Quiver: keep it on the body";
+BINDING_NAME_SHEATHETEST_QUIVEROFF    = "Quiver: let the stock client hide it";

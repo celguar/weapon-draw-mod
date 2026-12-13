@@ -932,3 +932,218 @@ twelve sites with a line per change, and `dlls.txt` still names `sheathe.dll`
 beside `ShadowMaps.dll`. So the next run's log line says whether the twelve
 installed, and its `flags=` letters say which of them a remote unit's attack
 reached.
+
+## 13. The quiver's hide, and the hook that keeps it
+
+### What was asked, and why it is not one of the twelve
+
+The request was a checkbox that keeps the equipped quiver or ammo pouch on the
+body when the weapons go back, in any scenario. The twelve sites of §11 and §12
+are all calls **into** the sheathe setter, so none of them is where the quiver
+leaves: the unequip is a different function, reached from the same changes but
+from its own callers. The question was where that function is, what removes the
+quiver from it, and whether one hook can cover every scenario.
+
+### The mechanism, from the client's bytes
+
+`UnequipCharacterSlot` at `0x478960` removes a body-slot item from the
+character component: `this` in `ecx` is the component, the body slot is its one
+stack argument. Its prologue is seven bytes, `55 8b ec 53 8b 5d 08` --
+`push ebp`, `mov ebp, esp`, `push ebx`, `mov ebx, [ebp+8]` -- and the function
+ends `pop edi; pop esi; pop ebx; pop ebp; ret 4`. The slot-11 arm is at
+`0x478a18`:
+
+```
+0x478a18  83 fb 0b              cmp ebx, 0xb          ; the quiver's slot
+0x478a1b  75 1a                 jne past the arm
+0x478a1d  8b 4e 38              mov ecx, [esi+0x38]   ; the character model
+0x478a20  ba 1a 00 00 00        mov edx, 0x1a         ; attachment 26
+0x478a25  e8 56 19 00 00        call 0x47a380         ; detach the quiver model
+0x478a2a  89 ...                the record at [esi+0x4d4] cleared
+```
+
+The quiver is body slot 11 and nothing else. Its record is not found by an
+equipment slot: `0x611e10` (`RefreshRangedWeaponModel`) resolves it with
+`FindItemByClass` over class 11, and the equip path attaches
+`Item\ObjectComponents\Quiver\` plus the record's model name at attachment 26.
+There is no manual-unequip path to it -- the only way the quiver leaves the body
+is this function.
+
+The set path is its mirror, and it is self-cleaning. `0x478aa0` bounds-checks
+the slot against `[0xc0dc14]` and calls `0x478ad0`, which records the item at
+`[comp+0x4a8+slot*4]` -- slot 11's record is `[comp+0x4d4]`, the same word the
+unequip clears -- sets the component's changed flag at `[comp+0xa]`, and for
+slot 11 at `0x478b60`: detach attachment `0x1a` when the new item is nonzero,
+then `call 0x479c50` to attach the new quiver model. So an old quiver is always
+replaced cleanly at the next equip, and a skipped unequip can never leave two
+quivers on the body.
+
+Of the function's 39 callers, exactly four pass 11 as an immediate, and all
+four are sheathe or ranged-weapon changes:
+
+| push | call | inside |
+| --- | --- | --- |
+| `0x5def7f` | `0x5def81` | `0x5dee30`, OnVisibleItemChanged: the visible item of the ranged slot, offset `0x11`, changing |
+| `0x611813` | `0x611815` | `0x611770`, ApplySheatheChange: the change out of state 2 to state 0 |
+| `0x611ba6` | `0x611ba8` | `0x611b60`, AnimateSheatheChange: the same change, the animated half |
+| `0x611f17` | `0x611f19` | `0x611e10`, RefreshRangedWeaponModel: the nonzero argument passed when the ranged state ends |
+
+The rest pass slots 0 through 10. The only caller that reaches 11 another way
+is the loop at `0x5044b7` inside `0x504490`, `DressUpModel::ClearModel`
+(benilla-re, verified), which walks `edi` from 0 to 11 clearing the preview
+model's own component; the dispatch table of `0x478bd0` was checked entry by
+entry and covers slots 0 through 10 with no 11 entry and a default that only
+returns. The entry hook covers the dress-up loop too, which is one reason for
+hooking the entry at all.
+
+### The hook, and why it stands at the function's own entry
+
+The machinery is call-site specific -- each of the four callers sits at its own
+`push`/`call` pair -- so hooking the four sites would mean four windows and
+four landings. The function's entry is one window for every scenario, the
+dress-up loop included, and the function has no unit gating to undo: it does
+the same work for any component it is handed, which is what "in any scenario"
+has to mean.
+
+The hook is the five-byte `E9` at `0x478960`, over the seven-byte prologue; the
+tail of `mov ebx, [ebp+8]` is left in the client as bytes the `jmp` never
+reaches. The landing (`k_landing_quiver`, 48 bytes, at
+`STUB_PAGE_QUIVER = STUB_PAGE_ACTIVE + STUB_ACTIVE_BYTES = 779`) pushes
+`pushad`/`pushfd`, stores the body slot and the component from the registers
+into `g_quiver_slot`/`g_quiver_comp`, calls the zero-argument `DetourQuiver`,
+and tests the answer before any pop -- `popad` restores `eax`, so a test after
+the pop reads the caller's own register instead of the decision, which is the
+bug the first build of this landing shipped -- and then either replays all
+seven prologue bytes and `jmp 0x478967`, the stock unequip, or answers `ret 4`
+without touching the record or the attachment, and the quiver stays on. Each
+path carries its own `popfd`/`popad`. The seven pinned bytes decode to exactly
+four instructions, so the resume at `0x478967` is the pin's own proof of the
+boundary; `verify_dll.py` re-checks that the landing's prologue slot equals the
+client's prologue, that the test sits right after the call, and that the `jne`
+lands on the skip's own `popfd`/`popad`/`ret 4`.
+
+The skip is safe in every scenario because of the two facts above: the set path
+detaches attachment `0x1a` before it attaches the new model, and an unequip of
+a slot with no record is already a no-op the stock function answers with its
+own cleanup. All five of the function's return paths are
+`pop edi; pop esi; pop ebx; pop ebp; ret 4`, and no caller depends on the
+result, so answering `ret 4` from the landing changes nothing the client reads.
+
+`DetourQuiver` answers 1 only when the `sheatheQuiver` control says 1: slot
+other than 11 answers 0 without polling, then `!g_ready`, rung `s`, and
+`!g_quiver_keep` all answer 0, and the last path tallies `g_quiver_kept` -- the
+stats line's `quiver=` figure -- and answers 1. There is no unit gate and no
+direction filter: the control is a plain yes-or-no over every unequip of slot
+11.
+
+### The control, and what each rung does with it
+
+`sheatheQuiver` is the sixth CVar, appended at the **end** of `k_cvar_names`
+(`CVAR_QUIVER 5u`) so the indices of the five before it do not move, default
+`"0"` -- opt-in, the stock client hides the quiver until the checkbox is ticked
+-- and read in `PollControls` through the `g_cvar_last_quiver` cache like the
+others. It has no rung letter, because the mode file cannot carry it: the
+install line says which of the three it is at every rung, rung `n` checks the
+two pins without hooking, rung `s` hooks but `DetourQuiver` answers 0 before it
+reads the control and the stock hide runs whatever the checkbox says, and rungs
+`s`, `a` and `f` install the hook and let the control decide.
+
+The addon side is the checkbox `SheatheTestQuiverBox` in the window, the stats
+row, `/weapondraw quiver on|off`, and the two key bindings. One fact from
+benilla-re (`systems/ui/button.md`) shapes the handler: the 1.12 client toggles
+the checked flag **before** running `OnClick`, so the handler reads
+`this:GetChecked()` for the new state and reverts the tick with `SetChecked`
+when the CVar is absent.
+
+### What has been watched, and what has not
+
+`probe_hooksite.py` gained the function's two pins -- the seven-byte prologue
+at `0x478960` and the nineteen-byte slot-11 arm at `0x478a18` -- and a span
+sweep of `0x478960` over `0x140` bytes, entry to its `ret 4`; it exits 0 on all
+three clients and ends `clients 3  distinct pinned windows 23 of 23`. The pins
+were verified byte-identical across all three copies. What has **not** been
+watched is the game itself: the proof is the stats' `quiver=` figure moving
+while the checkbox is ticked, and a weapon change that takes the pouch off with
+the checkbox off and leaves it on with the checkbox ticked.
+
+### The first in-game run, and the bug it exposed
+
+The first in-game run (the Turtle 1.12.1 client, the new DLL and addon, rung f)
+reported: the quiver stays, the checkbox cannot turn that off, the quiver hides
+after a teleport, reappears when a bow is equipped, and then stays.
+`Config.wtf` saved `sheatheUnits "p"` and the note but not `sheatheQuiver` --
+the client saves only CVars that differ from their default, so at logout the
+quiver control's value was the default `"0"`. The addon's write path was
+checked and is correct: `HasCVar` guards `GetCVar` with a pcall, the checkbox's
+`OnClick` reads `this:GetChecked()` after the client's own pre-click toggle,
+and `QuiverSet` sends `SetCVar("sheatheQuiver", ...)`. The DLL's read path was
+checked and is correct -- the same guarded read the `sheatheUnits` note of the
+same session proves works.
+
+What was wrong is the landing, and only an in-game run could show it: `popad`
+restores `eax`, and the landing tested `eax` *after* the pop window, so
+`test eax, eax; jne` read the caller's own `eax` at the unequip call site
+instead of `DetourQuiver`'s answer. The skip fired whenever the client's `eax`
+happened to be nonzero there and not when it was zero -- the checkbox was never
+consulted, and the three symptoms are exactly that: the quiver "stays" because
+`eax` was nonzero at the sites exercised, "cannot be turned off" because no
+value of the control changes the decision, and the teleport/bow sequence
+because those paths reach the hook with different register states. The other
+three landings do not carry the bug: `Decide` returns void and their landings
+test the flag global, not `eax`. The old `verify_dll.py` check could not catch
+it because it checked the buggy shape -- a check that encodes the mistake
+cannot find it.
+
+The fix moves the test to sit right after `call DetourQuiver` and gives each
+path its own `popfd`/`popad` -- the landing is 48 bytes now, the slot offsets
+are unchanged, and `BuildStub` and `verify_dll.py` now check that the test is
+adjacent to the call and that the `jne` lands on the skip's own
+`popfd`/`popad`/`ret 4`. While the fix was being verified, `verify_dll.py`
+caught a smaller mistake of the same kind: this machine's capstone disassembles
+`pushad`/`popad` as `pushal`/`popal`, so the image check's expected sequence
+has to carry those names.
+
+Two bounded log lines were added so the next run answers its own question
+instead of needing one: the first eight refused unequips (one line per refuse,
+naming the slot and the keep count) and, once per launch, the first failure to
+read the quiver control. Teleport is still open: if the rebuild's hide goes
+through `UnequipCharacterSlot` at slot 11, the fixed landing's skip covers it
+when the control says 1; if it goes through another path, the hide is stock on
+a path this hook does not stand on, and covering it would need a second hook
+or a re-equip after the rebuild.
+
+### The crash the fixed landing exposed, and the slot that held an address
+
+The next run crashed -- ERROR #132, ACCESS_VIOLATION -- whenever the checkbox
+was off and a ranged-to-melee switch ran the stock unequip, and never when the
+checkbox was on. Three reports, three fault addresses: `0x03638C9D` (read of
+`0x00000000`), `0x03838C9F` (write of `0xE7596E70`), `0x06C88C9D` (read of
+itself). None is in a registered module, the bytes at each fault are data, not
+code, and the low sixteen bits are the same in all three: `C9D`/`C9F`. The
+registers at the fault -- `EBX=11`, the frame pointer, `[ebp+8]=11`, `esp` one
+push below `ebp` -- say the stock run got through the prologue replay and died
+on the landing's last instruction, the `E9` jmp.
+
+The run's own log named the landing page: `0x31c0000`, `0x33c0000`,
+`0x6810000`. The quiver landing sits at `STUB_PAGE_QUIVER = 0x30B` in the page
+(the predicate stub at `0x300`, eleven bytes), and the slot at offset 39 had
+been filled with `ADDR_UNEQUIP_RESUME`, `0x478967` -- an address, where an
+`E9` jmp's operand is a displacement from the next instruction. The stock run
+therefore jumped to `page + 0x30B + 43 + 0x478967`, which for those three
+pages is `0x3638C9D`, `0x3838C9D` (the report faults two bytes in, after a
+harmless garbage instruction) and `0x6C88C9D` -- the three fault addresses
+exactly, and the constant `C9D` is the constant `0x478992` low bits of a
+64K-aligned page. The skip path answers `ret 4` and never takes the jmp, which
+is why the checkbox on never crashed and the old EAX-buggy landing -- which
+refused almost every unequip -- never reached the jmp either: the bug had been
+in the table since the first build, masked twice over.
+
+The fix computes the displacement the way the predicate stub's own jmp slot is
+computed -- `ADDR_UNEQUIP_RESUME` minus the address just past the jmp -- and
+the read-back check now compares the slot against that displacement instead of
+the address. The push/ret landings are unaffected: their resume slots are
+popped by a `ret`, which wants the address. The lesson the landing's comment
+now carries: the four landings that resume by pushing and returning want an
+address in the slot, and the one that resumes by jumping wants a distance, and
+nothing in the build told them apart until a crash report did.
+

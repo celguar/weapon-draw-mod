@@ -35,4 +35,10 @@
 	<Binding name="SHEATHETEST_ALIVE">
 		SheatheTest_Command("dead off");
 	</Binding>
+	<Binding name="SHEATHETEST_QUIVERON">
+		SheatheTest_Command("quiver on");
+	</Binding>
+	<Binding name="SHEATHETEST_QUIVEROFF">
+		SheatheTest_Command("quiver off");
+	</Binding>
 </Bindings>

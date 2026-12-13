@@ -21,3 +21,4 @@ probe_hooksite.local.txt
 
 # python's own scratch
 __pycache__/
+/scratch

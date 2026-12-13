@@ -8,11 +8,11 @@ the entry point with GetProcAddress(module, "Load")), it imports only the
 operating system's own DLLs (built with /MT: a /MD build would demand
 vcruntime140.dll next to the client, which the client's folder has no reason to
 carry), it is an i686 PE (build 5875 is a 32-bit image, an x64 DLL simply
-cannot load into it), its five byte tables survive the compiler intact -- the
-two landings and the predicate stub are what the client jumps into, and the pin
-tables are what install compares against -- and the landings' shape is still the
-one the header comment says, because one stray push and the esp the client's own
-setter sees is off by four and the first sheathe change faults inside the client.
+cannot load into it), its byte tables survive the compiler intact -- the landings
+and the predicate stub are what the client jumps into, and the pin tables are
+what install compares against -- and the landings' shape is still the one the
+header comment says, because one stray push and the esp the client's own setter
+sees is off by four and the first sheathe change faults inside the client.
 
 The landings are NOT inline asm, so they are not in .text: they are const arrays
 of bytes, which MSVC puts in .rdata, and BuildStub copies one into a private
@@ -42,6 +42,40 @@ own thiscall predicate reached without pushing anything:
 
     8B 0D <disp32>     mov ecx, [g_arg_unit]    slot UNIT = 2
     E9 <imm32>         jmp <IsActivePlayerUnit> slot JUMP  = 7
+
+The quiver landing, 48 bytes, is the odd one out: it stands at a function entry
+rather than a call site, so at its first byte esp points at the return address
+and the one argument -- the body slot -- is [esp+0x28] after pushad and pushfd,
+while `this`, the component, is still in ecx:
+
+    60 9C              pushad / pushfd
+    8B 44 24 28        mov eax, [esp+0x28]    the body slot
+    89 05 <disp32>     mov [g_quiver_slot], eax   slot BODY = 8
+    89 0D <disp32>     mov [g_quiver_comp], ecx   slot COMP = 14
+    B8 <imm32>         mov eax, <DetourQuiver>    slot DETOUR = 19
+    FF D0              call eax
+    85 C0              test eax, eax           the answer, before any pop
+    75 0E              jne -> the skip's pop and ret below
+    9D 61              popfd / popad           the stock run
+    55 8B EC 53 8B 5D 08   the seven prologue bytes, copied from the pin
+    E9 <disp32>        jmp <resume> = 0x478967    slot RESUME = 39: the
+                        displacement from the next instruction, not the
+                        address -- the push/ret landings carry an address
+                        in theirs; the first build stored the address in
+                        this one and its stock run jumped 4.5 MB past the
+                        landing page into whatever allocation sat there
+    9D 61              popfd / popad           the skip
+    C2 04 00           ret 4: the skipped unequip
+
+The detour's answer decides the shape, and it is tested where it is still the
+detour's: between the call and the first pop, because popad restores eax and a
+test after the pop reads the caller's own register -- the bug the first build
+of this landing shipped with. 0 replays the prologue and jmps back into the
+function -- the stock unequip -- and 1 answers ret 4 without touching the
+record or the attachment, so the quiver stays on. Each path carries its own
+popfd/popad. The prologue slot is checked against k_quiver_prologue, the same
+bytes CheckPins compares the client against, and the jne is checked to land on
+the skip's own popfd/popad/ret 4 at the table's end.
 
 The needle is PARSED out of mod.c rather than hardcoded, so the fingerprint
 cannot drift from the source: if someone edits a table, this script follows. It
@@ -112,6 +146,19 @@ TABLES = [
       "DETOUR": (0xB8, "mov eax,imm32"),
       "FLAG": (0x35, "modrm of push dword [disp32]"),
       "RESUME": (0x68, "push imm32")}, "ret", 0),
+    # the quiver's landing: the only one that stands at a function entry, so
+    # it has no flag to push and no three arguments to re-push. Its RESUME is
+    # the jmp back into the function, and the answer it gives with a ret 4 is
+    # the skip: the detour's own return value, tested between the call and the
+    # first pop, because popad restores eax and a test after the pop would
+    # read the caller's register instead.
+    # The prologue it replays is not a slot: the table carries the client's
+    # seven bytes itself, and BuildStub checks them against k_quiver_prologue.
+    ("k_landing_quiver", "STUB_Q_", 48,
+     {"BODY": (0x05, "modrm of mov [disp32],eax"),
+      "COMP": (0x0D, "modrm of mov [disp32],ecx"),
+      "DETOUR": (0xB8, "mov eax,imm32"),
+      "RESUME": (0xE9, "jmp rel32")}, "ret", 0),
     ("k_stub_active", "STUB_ACTIVE_", 10,
      {"UNIT": (0x0D, "modrm of mov ecx,[disp32]"),
       "JUMP": (0xE9, "jmp rel32")}, "jmp", 0),
@@ -122,7 +169,8 @@ TABLES = [
 PIN_TABLES = ("k_watcher_prologue", "k_watcher_call",
               "k_reconcile_prologue", "k_reconcile_call",
               "k_stow_call", "k_draw_melee_call",
-              "k_draw_ranged_call", "k_draw_ranged_edi_call")
+              "k_draw_ranged_call", "k_draw_ranged_edi_call",
+              "k_quiver_prologue", "k_quiver_slot11")
 
 # fallback tables, used only if mod.c cannot be read; kept in sync by hand and
 # the reason they are the same is the long comment above.
@@ -139,6 +187,9 @@ FALLBACK = {
                          "6a01ff35000000006a006800000000c3",
                          {"UNIT": 4, "STATE": 10, "STATE_IMM": 14, "DETOUR": 19,
                           "FLAG": 31, "RESUME": 38}),
+    "k_landing_quiver": ("609c8b442428890500000000890d00000000b800000000ffd085c0"
+                         "750e9d61558bec538b5d08e9000000009d61c20400",
+                         {"BODY": 8, "COMP": 14, "DETOUR": 19, "RESUME": 39}),
     "k_stub_active": ("8b0d00000000e900000000",
                       {"UNIT": 2, "JUMP": 7}),
 }
@@ -163,6 +214,10 @@ def parse_tables(source_text):
                 want = int(hit.group(1))
         if pre == "STUB_F_":
             hit = re.search(r"#define\s+STUB_FORCED_BYTES\s+(\d+)u?\b", source_text)
+            if hit:
+                want = int(hit.group(1))
+        if pre == "STUB_Q_":
+            hit = re.search(r"#define\s+STUB_Q_BYTES\s+(\d+)u?\b", source_text)
             if hit:
                 want = int(hit.group(1))
         slots = {}
@@ -280,8 +335,10 @@ def main(argv):
     md = Cs(CS_ARCH_X86, CS_MODE_32)
 
     try:
+        src_text = ""
         with open(MOD_CPP, "rb") as fh:
-            tables = parse_tables(fh.read().decode("utf-8", "replace"))
+            src_text = fh.read().decode("utf-8", "replace")
+        tables = parse_tables(src_text)
         if tables is None:
             print("mod.c has no landing tables: falling back to the hardcoded"
                   " needles")
@@ -323,6 +380,78 @@ def main(argv):
                 print("   %sSLOT_%s=%d does not sit on a zeroed imm32 operand of"
                       " %s: install would write an address into the middle of an"
                       " instruction" % (t["pre"], slot, where, why))
+
+    # the quiver landing replays the prologue its hook covers, so the bytes it
+    # carries in its prologue slot must be the bytes CheckPins compares the
+    # client against -- one set of bytes, two uses, and a table edited without
+    # its pin would resume the function at bytes the client never had. The
+    # answer is checked the same way it is checked at runtime, in the order the
+    # landing runs it: the detour's answer tested between the call and the
+    # first pop -- popad restores eax, so a test after the pop reads the
+    # caller's own register, which is the bug the first build shipped -- and
+    # the jne landing on the skip's own popfd/popad/ret 4 at the table's end,
+    # or the skipped unequip would fall into the prologue replay instead.
+    q = None
+    for t in tables:
+        if t["name"] == "k_landing_quiver":
+            q = t
+    if q is not None and src_text:
+        hit = re.search(r"#define\s+STUB_Q_SLOT_PROLOGUE\s+(\d+)u?", src_text)
+        ht = re.search(r"#define\s+STUB_Q_SLOT_TEST\s+(\d+)u?", src_text)
+        hj = re.search(r"#define\s+STUB_Q_SLOT_JNE\s+(\d+)u?", src_text)
+        pin = re.search(r"\bk_quiver_prologue\[\]\s*=\s*\{(.*?)\}\s*;",
+                        src_text, re.S)
+        if hit is None or ht is None or hj is None or pin is None:
+            bad += 1
+            print("   k_landing_quiver: STUB_Q_SLOT_PROLOGUE/TEST/JNE or"
+                  " k_quiver_prologue is not readable from mod.c: the landing's"
+                  " copied prologue and its answer are unchecked here")
+        else:
+            p = int(hit.group(1))
+            test = int(ht.group(1))
+            jne = int(hj.group(1))
+            raw = re.sub(r"/\*.*?\*/", "", pin.group(1), flags=re.S)
+            want_pro = bytes(int(tok, 16)
+                             for tok in re.findall(r"0[xX][0-9a-fA-F]+", raw))
+            if p + len(want_pro) > len(q["bytes"]) \
+                    or q["bytes"][p:p + len(want_pro)] != want_pro:
+                bad += 1
+                print("   k_landing_quiver: the prologue slot at %d does not"
+                      " carry the %d bytes of k_quiver_prologue: the landing"
+                      " would replay a prologue the client never had"
+                      % (p, len(want_pro)))
+            else:
+                print("   k_landing_quiver: the prologue slot at %d carries the"
+                      " %d bytes of k_quiver_prologue exactly"
+                      % (p, len(want_pro)))
+            if q["bytes"][test - 2:test] != b"\xff\xd0" \
+                    or q["bytes"][test:test + 2] != b"\x85\xc0":
+                bad += 1
+                print("   k_landing_quiver: the test at %d does not sit on the"
+                      " detour's answer right after the call: the popad window"
+                      " restores eax, so a test anywhere after it would read"
+                      " the caller's own register instead of the decision"
+                      % test)
+            else:
+                print("   k_landing_quiver: the test at %d sits on the detour's"
+                      " answer right after the call, before any pop" % test)
+            if jne + 2 > len(q["bytes"]) or q["bytes"][jne] != 0x75:
+                bad += 1
+                print("   k_landing_quiver: the jne at %d is missing: the"
+                      " skip-or-run branch is not there" % jne)
+            else:
+                tgt = jne + 2 + q["bytes"][jne + 1]
+                if tgt != len(q["bytes"]) - 5 \
+                        or q["bytes"][tgt:tgt + 5] != b"\x9d\x61\xc2\x04\x00":
+                    bad += 1
+                    print("   k_landing_quiver: the jne at %d skips to %d, which"
+                          " is not the skip's popfd/popad/ret 4 at the table's"
+                          " end: the skipped unequip would fall into the"
+                          " prologue replay" % (jne, tgt))
+                else:
+                    print("   k_landing_quiver: the jne at %d skips the stock"
+                          " run and lands on the skip's popfd/popad/ret 4 at"
+                          " %d" % (jne, tgt))
 
     for path in dlls:
         if not os.path.isfile(path):
@@ -366,7 +495,7 @@ def main(argv):
 
         # ---- the detours' epilogues: nothing to clean ----------------------
         map_path = os.path.join(os.path.dirname(path), "weapondraw.map")
-        for fn in ("DetourWatcher", "DetourReconcile",
+        for fn in ("DetourWatcher", "DetourReconcile", "DetourQuiver",
                    "DetourForced0", "DetourForced1", "DetourForced2",
                    "DetourForced3", "DetourForced4", "DetourForced5",
                    "DetourForced6", "DetourForced7", "DetourForced8",
@@ -428,22 +557,54 @@ def main(argv):
                           " into whatever the linker put after the array"
                           % (t["name"], t["tail"]))
                 if t["name"].startswith("k_landing"):
-                    esp, order, extra = esp_walk(data, md, base)
-                    print("     esp walk: %d after the last ret reached, order %s"
-                          % (esp, " ".join(order)))
-                    if extra:
-                        bad += 1
-                        print("     a landing with no stack arguments must carry no"
-                              " add/sub esp at all: %d(s)" % len(extra))
-                    # the instruction order after popad, which is what puts the
-                    # three arguments on esp and the resume address under them
-                    seq = [i.mnemonic for i in ins_list]
-                    if seq[-5:] != ["push", "push", "push", "push", "ret"]:
-                        bad += 1
-                        print("     after popad the landing must push send / flag"
-                              " / state / resume and ret: it ends %s, so esp at"
-                              " the resumed call is not the stock one"
-                              % " ".join(seq[-5:]))
+                    if t["name"] == "k_landing_quiver":
+                        # the function-entry landing: no arguments are pushed,
+                        # the answer branches, and the run path replays the
+                        # copied prologue and jmps back into the function, so
+                        # the generic walk and the push-tail check below are
+                        # not its shape; what it must carry is its own, in the
+                        # order that decides the answer before any register is
+                        # restored: call, then test, then the branch, then
+                        # each path's own pop window -- because popad restores
+                        # eax, a test after the pop would read the caller's
+                        # register instead of the detour's answer.
+                        want_seq = ["pushal", "pushfd", "mov", "mov", "mov",
+                                    "mov", "call", "test", "jne", "popfd",
+                                    "popal", "push", "mov", "push", "mov",
+                                    "jmp", "popfd", "popal", "ret"]
+                        seq = [i.mnemonic for i in ins_list]
+                        if seq != want_seq:
+                            bad += 1
+                            print("     the quiver landing must be pushad/pushfd,"
+                                  " the two saves, call, test, jne, then the"
+                                  " stock pop/prologue/jmp and the skip pop/ret,"
+                                  " in that order -- the test before any pop:"
+                                  " it disassembles to %s" % " ".join(seq))
+                        else:
+                            print("     the quiver landing is call / test / jne"
+                                  " with each path popping in its own turn, so"
+                                  " the decision is read off the detour and not"
+                                  " off the caller's restored eax, which is the"
+                                  " shape the header describes")
+                    else:
+                        esp, order, extra = esp_walk(data, md, base)
+                        print("     esp walk: %d after the last ret reached,"
+                              " order %s" % (esp, " ".join(order)))
+                        if extra:
+                            bad += 1
+                            print("     a landing with no stack arguments must"
+                                  " carry no add/sub esp at all: %d(s)"
+                                  % len(extra))
+                        # the instruction order after popad, which is what
+                        # puts the three arguments on esp and the resume
+                        # address under them
+                        seq = [i.mnemonic for i in ins_list]
+                        if seq[-5:] != ["push", "push", "push", "push", "ret"]:
+                            bad += 1
+                            print("     after popad the landing must push send /"
+                                  " flag / state / resume and ret: it ends %s, so"
+                                  " esp at the resumed call is not the stock one"
+                                  % " ".join(seq[-5:]))
             if found == 0:
                 bad += 1
                 print("   the %d-byte %s table is NOT in any section of this image:"
