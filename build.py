@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-build.py -- compile sheathe.dll, the 32-bit DLL mod that makes the 1.12.1
+build.py -- compile weapondraw.dll, the 32-bit DLL mod that makes the 1.12.1
 client play its own sheathe animation and sheathe sound for the players it
 does not control. CMake (CMakeLists.txt, CMakePresets.json) is the canonical
 build and README.md's commands use it; build.py is the no-CMake fallback, the
@@ -14,7 +14,7 @@ in sync if you change one):
 
     /TC                     C, not C++: mod.c is C (the client's thiscall and
                             cdecl layouts, no mangling), and in C mode Load
-                            becomes _Load, the symbol sheathe.def exports as the
+                            becomes _Load, the symbol weapondraw.def exports as the
                             plain "Load" that VanillaFixes resolves with
                             GetProcAddress(module, "Load").
     /O2 /W3                 optimize; warnings kept readable.
@@ -25,7 +25,7 @@ in sync if you change one):
                             client, which the client's folder has no reason to
                             carry.
     /LD /Fe<out>            the DLL.
-    /link /DEF:sheathe.def
+    /link /DEF:weapondraw.def
           /MACHINE:IX86     the client is an i686 PE.
           /BASE:0x14000000  cosmetic: the DLL relocates, and the landing's
                             addresses are patched at install from what this
@@ -75,7 +75,7 @@ FLAGS = [
     r"/Feout\out.dll",
     "/Fo" + "out\\",
     "/link",
-    "/DEF:sheathe.def",
+    "/DEF:weapondraw.def",
     "/MACHINE:IX86",
     "/BASE:0x14000000",
     "/INCREMENTAL:NO",
@@ -101,7 +101,7 @@ NEED_LIBS = ("kernel32.lib", "ntdll.lib")
 # what mod.c must carry for there to be anything to build: the C file and the
 # export list. There is no second header in this project: the landing shapes
 # are const byte arrays inside mod.c itself.
-NEED_SOURCES = ("src" + os.sep + "mod.c", "sheathe.def")
+NEED_SOURCES = ("src" + os.sep + "mod.c", "weapondraw.def")
 
 
 def find_compiler():
@@ -314,13 +314,13 @@ def main(argv):
     out_dir = "out"
     if not os.path.isdir(out_dir):
         os.mkdir(out_dir)
-    # the name the project ships: out\sheathe.dll, with the sibling map verify_dll.py
+    # the name the project ships: out\weapondraw.dll, with the sibling map verify_dll.py
     # reads. CMake's own build puts the same pair under build\Release\ and does not
     # rename them, so the two build paths agree on the name. The module-level FLAGS
     # spell out\out.dll and out\out.map so the flag list reads as one block here;
     # this is where the shipped names get decided.
-    dll_out = "sheathe.dll"
-    map_out = "sheathe.map"
+    dll_out = "weapondraw.dll"
+    map_out = "weapondraw.map"
     flags = []
     for f in FLAGS:
         if f.startswith("/Fe"):
@@ -339,7 +339,7 @@ def main(argv):
     if done.returncode != 0:
         print("build FAILED: cl exit code %d" % done.returncode)
         return done.returncode
-    exe_out = os.path.join(out_dir, "sheathe.dll")
+    exe_out = os.path.join(out_dir, "weapondraw.dll")
     if not os.path.isfile(exe_out):
         print("cl reported success but %s is not there: check the flags" % exe_out)
         return 1

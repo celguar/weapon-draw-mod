@@ -1,0 +1,6 @@
+## Interface: 11200
+## Title: Weapon Draw
+## Author: celguar
+## Notes: Weapon draw and sheathe animation controls for weapondraw.dll: /weapondraw. Needs weapondraw.dll loaded next to the client.
+
+WeaponDraw.lua

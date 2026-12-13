@@ -1,4 +1,4 @@
-/* sheathe.dll -- the sheathe animation and sound for OTHER players.
+/* weapondraw.dll -- the sheathe animation and sound for OTHER players.
  *
  * WoW 1.12.1 (WoW.exe 1.12.1.5875), 32-bit. Loaded by a DLL loader: exports
  * `Load`, returns 0 to say the mod is installed, non-zero to say it refused.
@@ -115,7 +115,7 @@
  * is a plain c3 ret and that neither detour's body reads the caller's frame at
  * or past [ebp+8].
  *
- * WHAT THE LOG SAYS (sheathe-mod.log.txt, next to the .dll).
+ * WHAT THE LOG SAYS (weapondraw-mod.log.txt, next to the .dll).
  *
  *   One install line names the rungs, both hook sites, the setter and the
  *   logging level: that is the line a clean run writes. Lines that say something
@@ -137,7 +137,7 @@
  *
  * CONFIG -- the mode file.
  *
- *   sheathe-mod.mode next to this file. The first letter decides what runs:
+ *   weapondraw-mod.mode next to this file. The first letter decides what runs:
  *     n        install nothing: the log, the pins and the refusal rules, and
  *              the hooks are left exactly as the client's own bytes
  *     s        install the landings but keep the stock `instant` for everything
@@ -260,7 +260,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STAMP "[sheathe] "
+#define STAMP "[weapondraw] "
 
 /* Which rung a mode rides: n pins only, s installs and keeps the stock flag,
  * a is the rung that answers the question this mod is about. f is the shipping
@@ -710,8 +710,8 @@ static const unsigned char k_stub_active[] = {
 static HMODULE g_self;
 static DWORD g_t0;                /* GetTickCount at load: the log's zero */
 static char g_dir[MAX_PATH];      /* the directory this .dll sits in      */
-static char g_modePath[MAX_PATH]; /* <dir>\sheathe-mod.mode               */
-static char g_logPath[MAX_PATH];  /* <dir>\sheathe-mod.log.txt            */
+static char g_modePath[MAX_PATH]; /* <dir>\weapondraw-mod.mode            */
+static char g_logPath[MAX_PATH];  /* <dir>\weapondraw-mod.log.txt         */
 static char g_mode;               /* the mode file's first letter         */
 static int g_verbose;             /* 'v' in the mode file                 */
 static int g_all_units;           /* 'p': the player test is off          */
@@ -1345,9 +1345,14 @@ static int BuildStub(void)
         }
     }
 
-    /* one line per landing, read back from the page: twelve sites can be hooked
-     * now, and one sentence holding all of their addresses is harder to read
-     * against a crash report than one line per landing */
+    /* The page line is the install summary's companion and stays at every
+     * level. The per-landing lines -- one per site, read back from the page --
+     * are debug detail like the per-site and per-hook lines: a quiet run, the
+     * default and what a run without a mode file gets, keeps the page line and
+     * the install sentence, and the per-landing lines and the byte dumps come
+     * only with 'v'. One line per landing, read back from the page: twelve
+     * sites can be hooked now, and one sentence holding all of their addresses
+     * is harder to read against a crash report than one line per landing. */
     snprintf(msg, sizeof msg,
              "the landings are in a page at %#x of %#x bytes: %u for the watcher,"
              " %u for the reconcile's fallback, %u each for the %u forced-state"
@@ -1360,22 +1365,22 @@ static int BuildStub(void)
              (unsigned)(size_t)g_stub_active,
              (unsigned)ADDR_IS_ACTIVE_PLAYER_UNIT);
     LogMsg(msg);
-    if (g_want_watcher)
-        LogLanding("watcher", g_stub_watcher, STUB_W_SLOT_DETOUR,
-                   STUB_W_SLOT_FLAG, STUB_W_SLOT_RESUME,
-                   (unsigned)sizeof k_landing_watcher);
-    if (g_want_reconcile)
-        LogLanding("reconcile fallback", g_stub_reconcile, STUB_C_SLOT_DETOUR,
-                   STUB_C_SLOT_FLAG, STUB_C_SLOT_RESUME,
-                   (unsigned)sizeof k_landing_reconcile);
-    for (k = 0u; k < FORCED_SITES; k++) {
-        if (!g_want_forced[k])
-            continue;
-        LogLanding(g_forced_name[k], g_stub_forced[k], STUB_F_SLOT_DETOUR,
-                   STUB_F_SLOT_FLAG, STUB_F_SLOT_RESUME,
-                   (unsigned)sizeof k_landing_forced);
-    }
     if (g_verbose) {
+        if (g_want_watcher)
+            LogLanding("watcher", g_stub_watcher, STUB_W_SLOT_DETOUR,
+                       STUB_W_SLOT_FLAG, STUB_W_SLOT_RESUME,
+                       (unsigned)sizeof k_landing_watcher);
+        if (g_want_reconcile)
+            LogLanding("reconcile fallback", g_stub_reconcile, STUB_C_SLOT_DETOUR,
+                       STUB_C_SLOT_FLAG, STUB_C_SLOT_RESUME,
+                       (unsigned)sizeof k_landing_reconcile);
+        for (k = 0u; k < FORCED_SITES; k++) {
+            if (!g_want_forced[k])
+                continue;
+            LogLanding(g_forced_name[k], g_stub_forced[k], STUB_F_SLOT_DETOUR,
+                       STUB_F_SLOT_FLAG, STUB_F_SLOT_RESUME,
+                       (unsigned)sizeof k_landing_forced);
+        }
         if (g_want_watcher)
             LogHex("the watcher landing's bytes", g_stub_watcher,
                    (unsigned)sizeof k_landing_watcher);
@@ -1565,11 +1570,17 @@ static int PatchHook(DWORD hook_at, DWORD site, const unsigned char *pin,
     }
     if (perms)
         VirtualProtect(page_base, 0x1000u, old_protect, (LPDWORD)&old_protect);
-    snprintf(msg, sizeof msg, "hooked: jmp at %#x reaches the landing at %#x, which"
-             " resumes at %#x and lets the client's own call at %#x run",
-             (unsigned)hook_at, (unsigned)(size_t)landing,
-             (unsigned)(size_t)(site - 2u), (unsigned)call_at);
-    LogMsg(msg);
+    /* the per-hook proof line is debug detail like the per-site ones: a quiet
+     * run keeps the install sentence, and a hook that did NOT install says so
+     * and refuses the run either way, so nothing a quiet run hides can be a
+     * failure that goes unnoticed */
+    if (g_verbose) {
+        snprintf(msg, sizeof msg, "hooked: jmp at %#x reaches the landing at %#x, which"
+                 " resumes at %#x and lets the client's own call at %#x run",
+                 (unsigned)hook_at, (unsigned)(size_t)landing,
+                 (unsigned)(size_t)(site - 2u), (unsigned)call_at);
+        LogMsg(msg);
+    }
     return 1;
 }
 
@@ -2995,7 +3006,7 @@ static void LogInstallLine(const char *note)
     DescribeUnits(units, sizeof units);
     SiteLetters(letters, sizeof letters, 0);
     snprintf(msg, sizeof msg,
-             "installed: sheathe.dll for the client, rung %c, sites %s, units %s,"
+             "installed: weapondraw.dll for the client, rung %c, sites %s, units %s,"
              " logging %s; the watcher of the server's sheathe byte at %#x hooks"
              " %#x and the animation reconcile at %#x hooks %#x for the fallback,"
              " and the forced-state sites are hooked at their call minus 8: all of"
@@ -3011,16 +3022,22 @@ static void LogInstallLine(const char *note)
     LogMsg(msg);
     /* the forced-state sites in lines of their own: ten addresses do not belong
      * in one sentence, and a hook address that is the site's first push is only
-     * useful against a disassembler once it is next to the site it stands on */
-    for (k = 0u; k < FORCED_SITES; k++) {
-        if (!g_want_forced[k])
-            continue;
-        snprintf(msg, sizeof msg,
-                 "installed: the forced-state site %s at %#x is hooked at %#x, the"
-                 " site's first of the three pushes the setter call takes",
-                 g_forced_letter[k], (unsigned)g_forced_call[k],
-                 (unsigned)(g_forced_call[k] - 8u));
-        LogMsg(msg);
+     * useful against a disassembler once it is next to the site it stands on.
+     * Debug detail: a quiet run -- the default, and what a run without a mode
+     * file gets -- keeps the one install sentence and names the sites there,
+     * and the per-site lines come only with 'v', which is what the mode file
+     * is for */
+    if (g_verbose) {
+        for (k = 0u; k < FORCED_SITES; k++) {
+            if (!g_want_forced[k])
+                continue;
+            snprintf(msg, sizeof msg,
+                     "installed: the forced-state site %s at %#x is hooked at %#x, the"
+                     " site's first of the three pushes the setter call takes",
+                     g_forced_letter[k], (unsigned)g_forced_call[k],
+                     (unsigned)(g_forced_call[k] - 8u));
+            LogMsg(msg);
+        }
     }
 }
 
@@ -3174,8 +3191,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
             else
                 g_dir[0] = 0;
         }
-        snprintf(g_modePath, sizeof g_modePath, "%s\\sheathe-mod.mode", g_dir);
-        snprintf(g_logPath, sizeof g_logPath, "%s\\sheathe-mod.log.txt", g_dir);
+        snprintf(g_modePath, sizeof g_modePath, "%s\\weapondraw-mod.mode", g_dir);
+        snprintf(g_logPath, sizeof g_logPath, "%s\\weapondraw-mod.log.txt", g_dir);
         /* Install nothing here: the loader lock. VanillaFixes injects VfPatcher
          * dll before any dlls.txt DLL and calls our `Load` on the main thread
          * later, so all of the install lives in Load. A loader that never calls

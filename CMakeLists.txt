@@ -1,13 +1,13 @@
-# sheathe.dll -- the 1.12.1 client's sheathe animation and sound for other
+# weapondraw.dll -- the 1.12.1 client's sheathe animation and sound for other
 # players, as described in README.md. The only supported configuration is 32-bit.
 cmake_minimum_required(VERSION 3.10)
 
 # Only C: src/mod.c is C written around the client's thiscall/__cdecl layouts,
-# and sheathe.def exports the undecorated `Load` that VanillaFixes resolves with
+# and weapondraw.def exports the undecorated `Load` that VanillaFixes resolves with
 # GetProcAddress(module, "Load"). A C++ build of the same file mangles that
 # name, so the language comes from the file extension and the flags below, and
 # a configure that silently picked C++ would be a different program.
-project(sheathe LANGUAGES C)
+project(weapondraw LANGUAGES C)
 
 # WoW.exe is 32-bit, so the injected DLL must be 32-bit: there is no valid
 # 64-bit configure of this project. Fail at configure time rather than let one
@@ -15,7 +15,7 @@ project(sheathe LANGUAGES C)
 # simply fails to load in the client, with no message here to point back at.
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR
-        "sheathe builds 32-bit only. This configure uses ${CMAKE_SIZEOF_VOID_P}-byte"
+        "weapondraw builds 32-bit only. This configure uses ${CMAKE_SIZEOF_VOID_P}-byte"
         " pointers. Delete the build directory, because CMake cannot switch platform in"
         " place, then configure with `cmake --preset win32` or `cmake -B build -A Win32`.")
 endif()
@@ -27,9 +27,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 # The .def is listed as a source, so CMake emits a quoted /DEF on the link on
 # every generator and relinks when the export list changes: keeping the exports
 # as a source rather than a linker flag means they cannot drift apart silently.
-add_library(sheathe SHARED
+add_library(weapondraw SHARED
             src/mod.c
-            sheathe.def)
+            weapondraw.def)
 
 # /MT asks for the static CRT, /TC states the language (the extension already
 # says it, and repeating it here keeps a generator that rewrites its own flags

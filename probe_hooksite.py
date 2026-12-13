@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 r"""
-probe_hooksite.py -- re-check the sheathe.dll hook sites on a real 1.12.1 client.
+probe_hooksite.py -- re-check the weapondraw.dll hook sites on a real 1.12.1 client.
 
-sheathe.dll refuses to patch unless the bytes at its hook addresses match what
+weapondraw.dll refuses to patch unless the bytes at its hook addresses match what
 benilla-re documented for build 5875, so this script is the build-time sanity
 check behind that rule: it prints the prologue, the pinned call window and the
 setter call of every function the mod touches, asserts the expected bytes, and
@@ -194,7 +194,7 @@ def whole_text(pe, data):
     return None
 
 
-# the functions sheathe.dll reads or writes near, used only to say whether two
+# the functions weapondraw.dll reads or writes near, used only to say whether two
 # copies of the client differ anywhere a patch would care about.
 SPANS = [(0x604C70, 0x600), (0x5FDF80, 0x400), (SETTER, 0x200),
          (0x5FFB10, 0x200), (0x458530, 0x200), (0x5FA6D0, 0x200),
@@ -234,7 +234,7 @@ def main(argv):
     for path in exes:
         pe = pefile.PE(path)
         exe_bytes = open(path, "rb").read()
-        # what the client says it is. Information only: sheathe.dll decides by
+        # what the client says it is. Information only: weapondraw.dll decides by
         # the pinned bytes, and a client that agrees with them takes the patch
         # whatever its banner says.
         banner = re.findall(rb"Build \d{3,5} \([^)]*\)", exe_bytes)

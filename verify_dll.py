@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-verify_dll.py -- confirm a built sheathe.dll carries what mod.c claims.
+verify_dll.py -- confirm a built weapondraw.dll carries what mod.c claims.
 
 mod.c says five things about the image it produces, and none of them is visible
 from the source alone: it exports an undecorated "Load" (VanillaFixes resolves
@@ -53,8 +53,8 @@ there is no add to match, so the landing must carry NO `add esp` at all and must
 push exactly send / flag / state / resume before its ret.
 
 Usage
-    python verify_dll.py [<sheathe.dll> ...]
-        (default: build\Release\sheathe.dll and out\sheathe.dll, whichever is
+    python verify_dll.py [<weapondraw.dll> ...]
+        (default: build\Release\weapondraw.dll and out\weapondraw.dll, whichever is
          there -- CMake's build and build.py's)
 
 Exit code 0 = every check passed. Anything else names what failed.
@@ -72,11 +72,11 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_32
 # absolute path keeps the script true on any machine.
 ROOT = os.path.dirname(os.path.abspath(__file__))
 MOD_CPP = os.path.join(ROOT, "src", "mod.c")
-DEFAULT_DLLS = [p for p in (os.path.join(ROOT, "build", "Release", "sheathe.dll"),
-                            os.path.join(ROOT, "out", "sheathe.dll"))
+DEFAULT_DLLS = [p for p in (os.path.join(ROOT, "build", "Release", "weapondraw.dll"),
+                            os.path.join(ROOT, "out", "weapondraw.dll"))
                 if os.path.isfile(p)]
 if not DEFAULT_DLLS:
-    DEFAULT_DLLS = [os.path.join(ROOT, "build", "Release", "sheathe.dll")]
+    DEFAULT_DLLS = [os.path.join(ROOT, "build", "Release", "weapondraw.dll")]
 
 # The DLLs a WoW 1.12.1 mod may legitimately import; anything else means the
 # build pulled in a CRT or C++ runtime the client's folder has no reason to
@@ -365,7 +365,7 @@ def main(argv):
             print("   import %s (%d named)%s" % (name, len(mod.imports), flag))
 
         # ---- the detours' epilogues: nothing to clean ----------------------
-        map_path = os.path.join(os.path.dirname(path), "sheathe.map")
+        map_path = os.path.join(os.path.dirname(path), "weapondraw.map")
         for fn in ("DetourWatcher", "DetourReconcile",
                    "DetourForced0", "DetourForced1", "DetourForced2",
                    "DetourForced3", "DetourForced4", "DetourForced5",

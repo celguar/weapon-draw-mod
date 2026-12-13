@@ -1,6 +1,6 @@
--- sheathe test: the in-game readout and controls for sheathe.dll.
+-- Weapon Draw: the in-game readout and controls for weapondraw.dll.
 --
--- A 1.12 addon has one way to talk to a .dll: the CVar. sheathe.dll registers
+-- A 1.12 addon has one way to talk to a .dll: the CVar. weapondraw.dll registers
 -- its own CVars (sheatheLoaded, sheatheAnim, sheatheUnits, sheatheStats,
 -- sheatheNote) with the client's own Register at 0x63db90 about a second after
 -- the client's Lua comes up, so this file can ask whether the mod is there at
@@ -14,11 +14,19 @@
 -- sheathe change happens. Every control below takes effect at the NEXT such
 -- change; a crowded city answers in milliseconds and a lone stand answers
 -- never, which is the same fact the log's "the landings ran N times" line
--- carries. /sheathe watch is how you watch one happen.
+-- carries. /weapondraw watch is how you watch one happen.
 
 local function Say(text)
-	DEFAULT_CHAT_FRAME:AddMessage("|cff88cc88sheathe|r: " .. text);
+	DEFAULT_CHAT_FRAME:AddMessage("|cff88cc88Weapon Draw|r: " .. text);
 end
+
+-- The debug switch, /weapondraw debug. With it on, the mod's notes come into
+-- chat as they are written, the window's sent/in-use line answers, and the
+-- watch carries its explanation; with it off, chat keeps the answers to
+-- commands and the window keeps its two drop-downs. A session's switch: the
+-- note channel is only ever one line deep, so leaving it undrained loses
+-- nothing but the telling.
+local debugMode = false;
 
 -- pcall, because GetCVar of a CVar that was never registered is an error.
 local function HasCVar(name)
@@ -161,11 +169,22 @@ end
 -- whole grammar: everything the grammar can say is remembered in one record, in
 -- grammar fragments, and every change re-sends the whole string, so changing the
 -- direction cannot quietly drop a class list or a cap typed by hand through
--- /sheathe units -- GrammarParse fills the same record from whatever string was
+-- /weapondraw units -- GrammarParse fills the same record from whatever string was
 -- last sent, which is what keeps the panel from rewriting a selection made
 -- outside it.
 
 local sel = { kind = "", dir = "", alive = "", classes = "", cap = "", verbose = "" };
+
+-- the record emptied: the empty control string means the mode file's own
+-- selection, so a reset cannot leave letters behind for a later button to send
+local function SelClear()
+	sel.kind = "";
+	sel.dir = "";
+	sel.alive = "";
+	sel.classes = "";
+	sel.cap = "";
+	sel.verbose = "";
+end
 
 -- The letters of the in-game grammar, one record per letter. x and # keep their
 -- whole fragment (the marker and its digits or ids), which is why an x the user
@@ -217,7 +236,7 @@ local function GrammarBuild()
 end
 
 -- sheatheUnits carries the mode file's own grammar, so the letters mean the same
--- thing here as they do in sheathe-mod.mode: p every kind, k only the units whose
+-- thing here as they do in weapondraw-mod.mode: p every kind, k only the units whose
 -- player bit is clear, #1,8,11 class ids (1 warrior, 2 hunter, 3 paladin, 4 rogue,
 -- 5 priest, 7 shaman, 8 mage, 9 warlock, 11 druid), x40 the cap on distinct units,
 -- v the log's per-change lines, and the two that answer when the animation should
@@ -238,13 +257,16 @@ local function UnitsSet(text)
 		return;
 	end
 	if text == "" then
-		-- the DLL reads an empty control as the mode file's own snapshot
+		-- the DLL reads an empty control as the mode file's own snapshot, and
+		-- the record empties with it, so a later button re-sends the empty
+		-- string rather than the letters the reset just gave up
 		SetCVar("sheatheUnits", "");
+		SelClear();
 		Say("units are back to what the mode file asked for; the units figure in the stats line names what is in use now.");
 		return;
 	end
 	-- the record is filled from what was sent, so a change made through the window
-	-- or through /sheathe when later carries the letters typed here instead of
+	-- or through /weapondraw when later carries the letters typed here instead of
 	-- overwriting them
 	GrammarParse(text);
 	SetCVar("sheatheUnits", text);
@@ -268,165 +290,355 @@ local function WhenApply(why)
 	end
 end
 
--- ---- the when window ---------------------------------------------------------------------
+-- ---- the Weapon Draw window ---------------------------------------------------------------------
+--
+-- /weapondraw opens this window: the mod's two questions, each answered by one
+-- drop-down of choices instead of a box of checkboxes. A drop-down cannot show
+-- two choices ticked at once, which is what the old boxes did when a section
+-- was clicked twice and read as broken; one choice per drop-down is the radio
+-- behaviour the boxes were meant to have. The shape is the sibling addon's
+-- window (ComfyAtmosphereWindow in comfyatmosphere): a dialog frame with the
+-- dialog's own background, the border on a frame of its own above the
+-- controls, the title in the dialog's header, a close X, a button at the
+-- bottom, and the name in UISpecialFrames so Escape closes it.
+--
+-- Section one, when to animate, is the sheatheAnim control and the direction
+-- letter of sheatheUnits in one choice: never is anim 0, weapon draw is anim 1
+-- with d, back to sheath is anim 1 with z, and both is anim 1 with neither,
+-- the shipping set. Section two, what units, is the kind letter alone: nothing
+-- for the player units the client does not control -- the shipping set, and
+-- the active player is left to the client's own toggle whatever the letter --
+-- p for every kind with a body model, k for the ones whose player bit is
+-- clear. Everything else the grammar carries -- the class list, the cap, the
+-- health condition -- is untouched by these two, and every change re-sends
+-- the whole string, the same rule the chat commands keep.
+--
+-- The line under the drop-downs answers what was sent and what the DLL says it
+-- is using; the two differ until the next sheathe change, which is the mod's
+-- one limit, and the hint names it.
 
--- Two questions, in the order a player asks them: which way the weapons go,
--- and whether a unit that is dying counts. Both are answered by letters, so
--- the window is only a way of saying the grammar with buttons; the line at
--- the bottom prints the string that was sent and what the DLL's own units
--- figure says is in use, which is the pair that answers whether the next
--- sheathe change took it.
+local window = nil;
+local winWhen = nil;
+local winUnits = nil;
+local winState = nil;
 
-local WHEN_DIR = {
-	{ "both", "", "both directions: the shipping set" },
-	{ "draw", "d", "only the weapons coming out of a sheath" },
-	{ "stow", "z", "only the weapons going back to a sheath" },
+-- The window is wide enough for the drop-downs to sit clear of the border's
+-- inner edge: the longest choice, "NPCs, pets and creatures", sets the
+-- drop-down width, and the frame widens around it rather than the text being
+-- allowed to touch the rim. This client's drop-down template hangs its arrow
+-- button off the frame's right edge -- the field is the frame's width and the
+-- arrow reaches past it -- so the window is wider than both, and the arrow
+-- ends inside the border with room to spare.
+local WIN_WIDTH = 352;
+local WIN_HEIGHT = 288;
+local WIN_X = 26;
+local WIN_DD = 248;
+
+-- The two sections in the order the window lists them. value is what the
+-- selection stands for, label what the drop-down shows, desc the tooltip.
+local WHEN_CHOICES = {
+	{ value = "never", label = "Never",
+	  desc = "No animation at all: the stock at-once change, the same as /weapondraw off." },
+	{ value = "draw", label = "Weapon draw",
+	  desc = "Only the weapons coming out of a sheath animate, the unsheathe direction." },
+	{ value = "stow", label = "Back to sheath",
+	  desc = "Only the weapons going back to a sheath animate, the sheathe direction." },
+	{ value = "both", label = "Both",
+	  desc = "Both directions animate, the shipping set, the same as /weapondraw on." },
 };
 
-local WHEN_COND = {
-	{ "alive", "h", "skip a unit at or below 0 health" },
-	{ "health", "", "animate whatever the health is" },
+local UNITS_CHOICES = {
+	{ value = "", label = "Other players",
+	  desc = "The player units the client does not control: the shipping set." },
+	{ value = "p", label = "Everyone",
+	  desc = "Players, pets, creatures and totems: every kind with a body model." },
+	{ value = "k", label = "NPCs, pets and creatures",
+	  desc = "Only the units whose player bit is clear: pets, creatures, totems and npcs." },
 };
 
-local whenWindow = nil;
-local WHEN_WIDTH = 250;
-
--- the bottom line: what was sent, and what the DLL says is in use. The two
--- differ until a sheathe change happens, which is the whole point of the
--- mod having no per-frame hook, so the line says both rather than one. This
--- is above the buttons because a button calls it once it has sent a new
--- selection, and a name is only visible below the line that declares it.
-local function WhenSayState()
-	if whenWindow and whenWindow.stateText then
-		local v = StatsRead();
-		local sent = GrammarBuild();
-		if sent == "" then
-			sent = "(empty: the mode file's selection)";
+local function ChoiceLabel(choices, value)
+	for _, c in ipairs(choices) do
+		if c.value == value then
+			return c.label;
 		end
-		whenWindow.stateText:SetText("sent " .. sent .. "; in use " .. ((v and v.units) or "nothing polled yet") .. ".");
+	end
+	return value or "";
+end
+
+-- What the two controls stand for right now: the anim control and the
+-- direction letter for section one, the kind letter for section two.
+local function WhenCurrent()
+	if Get("sheatheAnim") ~= "1" then
+		return "never";
+	end
+	if sel.dir == "d" then
+		return "draw";
+	end
+	if sel.dir == "z" then
+		return "stow";
+	end
+	return "both";
+end
+
+local function UnitsCurrent()
+	return sel.kind;
+end
+
+-- the line that answers: what was sent, and what the DLL says it is using.
+-- The two differ until a sheathe change happens, which is the whole point of
+-- the mod having no per-frame hook, so the line says both rather than one.
+local function WindowSayState()
+	if not winState then
+		return;
+	end
+	if not debugMode then
+		-- the sent/in-use line is debug output: a player does not read it, and
+		-- the two drop-downs above answer the same questions in words
+		winState:SetText("");
+		return;
+	end
+	local v = StatsRead();
+	local sent = GrammarBuild();
+	if sent == "" then
+		sent = "(empty: the mode file's selection)";
+	end
+	local text = "sent " .. sent .. "; in use " .. ((v and v.units) or "nothing polled yet");
+	if not HasCVar("sheatheAnim") or not HasCVar("sheatheUnits") then
+		text = "the mod's controls are not registered, so nothing here is set; " .. text;
+	end
+	winState:SetText(text);
+end
+
+-- The debug switch itself: one command turns the extra output on and off, and
+-- the window's line follows it at once.
+local function DebugToggle()
+	debugMode = not debugMode;
+	if debugMode then
+		Say("debug output is on: the mod's notes, the window's sent/in-use line and the watch's explanation come into chat.");
+		Say("The figures answer the same either way: /weapondraw stats and /weapondraw watch.");
+	else
+		Say("debug output is off: chat keeps the answers to commands, and the window keeps its drop-downs.");
+	end
+	WindowSayState();
+end
+
+-- A choice from the window: the same record and the same whole-string send
+-- the chat commands use, minus the chat lines, because the window's own line
+-- answers instead.
+local function WhenPick(value)
+	if HasCVar("sheatheAnim") then
+		SetCVar("sheatheAnim", value == "never" and "0" or "1");
+	end
+	if value ~= "never" then
+		sel.dir = (value == "draw") and "d" or ((value == "stow") and "z" or "");
+		if HasCVar("sheatheUnits") then
+			SetCVar("sheatheUnits", GrammarBuild());
+		end
+	end
+	WindowSayState();
+end
+
+local function UnitsPick(value)
+	sel.kind = value;
+	if HasCVar("sheatheUnits") then
+		SetCVar("sheatheUnits", GrammarBuild());
+	end
+	WindowSayState();
+end
+
+-- The two drop-downs, built the way this client builds them: 1.12 calls the
+-- init function and the entry's click function with no arguments, the entry
+-- button is `this` and its id is its place in the list, so the pick reads the
+-- choice out of the list by that id rather than out of a captured loop
+-- variable, which in this language would be the last one for every entry.
+local function WhenInit()
+	for _, choice in ipairs(WHEN_CHOICES) do
+		local info = {};
+		info.text = choice.label;
+		info.func = function()
+			local pick = WHEN_CHOICES[this:GetID()];
+			WhenPick(pick.value);
+			UIDropDownMenu_SetText(pick.label, winWhen);
+			UIDropDownMenu_SetSelectedValue(winWhen, pick.value);
+		end;
+		info.checked = (WhenCurrent() == choice.value);
+		UIDropDownMenu_AddButton(info);
 	end
 end
 
-local function WhenButton(parent, y, row, field)
-	local box = CreateFrame("CheckButton", "SheatheTestWhen" .. field .. row[1],
-		parent, "UICheckButtonTemplate");
-	box:SetWidth(26);
-	box:SetHeight(26);
-	box:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, y);
-	getglobal("SheatheTestWhen" .. field .. row[1] .. "Text"):SetText(row[3]);
-	box.whenField = field;
-	box.whenLetter = row[2];
-	box:SetScript("OnClick", function()
-		local letter = this.whenLetter;
-		if this.whenField == "Dir" then
-			sel.dir = letter;
-		else
-			sel.alive = letter;
-		end
-		WhenApply("the window asked for the whole selection again");
-		-- and the bottom line answers what is in use, which is the pair a
-		-- player needs to see: what was sent only takes effect at the next
-		-- sheathe change
-		WhenSayState();
-	end);
-	return box;
+local function UnitsInit()
+	for _, choice in ipairs(UNITS_CHOICES) do
+		local info = {};
+		info.text = choice.label;
+		info.func = function()
+			local pick = UNITS_CHOICES[this:GetID()];
+			UnitsPick(pick.value);
+			UIDropDownMenu_SetText(pick.label, winUnits);
+			UIDropDownMenu_SetSelectedValue(winUnits, pick.value);
+		end;
+		info.checked = (UnitsCurrent() == choice.value);
+		UIDropDownMenu_AddButton(info);
+	end
 end
 
-local function WhenRefresh()
-	for _, field in ipairs({ "Dir", "Cond" }) do
-		local rows = (field == "Dir") and WHEN_DIR or WHEN_COND;
-		for _, row in ipairs(rows) do
-			local box = getglobal("SheatheTestWhen" .. field .. row[1]);
-			local wanted = (field == "Dir") and sel.dir or sel.alive;
-			if box then
-				box:SetChecked(wanted == row[2]);
+-- The tooltip of a drop-down: the label of the choice it stands for and what
+-- that choice means, the way the sibling's controls carry their descriptions.
+local function DDTooltip(choices, curfn)
+	return function()
+		local v = curfn();
+		for _, c in ipairs(choices) do
+			if c.value == v then
+				GameTooltip:SetOwner(this, "ANCHOR_RIGHT");
+				GameTooltip:SetText(c.label, 1, 1, 1);
+				GameTooltip:AddLine(c.desc, 1, 1, 1, 1);
+				GameTooltip:Show();
+				return;
 			end
 		end
+	end;
+end
+
+-- What the drop-downs answer with, taken from the record the control channel
+-- last carried, so a change made in chat or by hand between shows is what the
+-- window shows rather than what it last sent itself.
+local function WindowRefresh()
+	local cur = Get("sheatheUnits");
+	if cur ~= nil then
+		if cur == "" then
+			SelClear();
+		else
+			GrammarParse(cur);
+		end
 	end
+	if winWhen then
+		UIDropDownMenu_SetText(ChoiceLabel(WHEN_CHOICES, WhenCurrent()), winWhen);
+	end
+	if winUnits then
+		UIDropDownMenu_SetText(ChoiceLabel(UNITS_CHOICES, UnitsCurrent()), winUnits);
+	end
+	WindowSayState();
 end
 
 local function WindowBuild()
-	local f = CreateFrame("Frame", "SheatheTestWhenWindow", UIParent);
-	f:SetWidth(WHEN_WIDTH);
-	f:SetHeight(272);
-	f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 40, -300);
+	local f = CreateFrame("Frame", "SheatheTestWindow", UIParent);
+	f:SetWidth(WIN_WIDTH);
+	f:SetHeight(WIN_HEIGHT);
+	f:SetPoint("CENTER", UIParent, "CENTER", 0, 0);
 	f:SetFrameStrata("DIALOG");
 	f:SetBackdrop({
 		bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-		tile = true, tileSize = 16, edgeSize = 16,
-		insets = { left = 8, right = 8, top = 8, bottom = 8 },
+		tile = true, tileSize = 32,
+		insets = { left = 11, right = 12, top = 12, bottom = 11 },
 	});
-	f:SetBackdropColor(0, 0, 0, 0.75);
-	f:SetBackdropBorderColor(0.6, 0.6, 0.6, 1);
 	f:EnableMouse(true);
 	f:SetMovable(true);
 	f:RegisterForDrag("LeftButton");
 	f:SetScript("OnDragStart", function() this:StartMoving(); end);
 	f:SetScript("OnDragStop", function() this:StopMovingOrSizing(); end);
-	table.insert(UISpecialFrames, "SheatheTestWhenWindow");
+	f:SetScript("OnShow", WindowRefresh);
+	table.insert(UISpecialFrames, "SheatheTestWindow");
 
-	local close = CreateFrame("Button", "SheatheTestWhenClose", f,
-		"UIPanelCloseButton");
-	close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -10, -8);
+	-- The border on a frame of its own, above the controls: a frame draws its
+	-- backdrop under its children, so this covers their outer edges. It takes
+	-- no mouse, and the title and the close button go above it.
+	local rim = CreateFrame("Frame", "SheatheTestWindowRim", f);
+	rim:SetAllPoints(f);
+	rim:SetBackdrop({
+		edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+		edgeSize = 32,
+		insets = { left = 11, right = 12, top = 12, bottom = 11 },
+	});
+	rim:SetFrameLevel(f:GetFrameLevel() + 10);
 
-	local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal");
-	title:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -12);
-	title:SetText("sheathe.dll: when the animation should work");
+	-- The title in the dialog's own header, gold as the sibling's window has it
+	local header = rim:CreateTexture(nil, "ARTWORK");
+	header:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Header");
+	header:SetWidth(256);
+	header:SetHeight(64);
+	header:SetPoint("TOP", f, "TOP", 0, 12);
+	local title = rim:CreateFontString(nil, "OVERLAY", "GameFontNormal");
+	title:SetPoint("TOP", header, "TOP", 0, -14);
+	title:SetText("Weapon Draw");
+	title:SetTextColor(1, 0.82, 0, 1);
 
-	local head = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall");
-	head:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -30);
-	head:SetWidth(WHEN_WIDTH - 20);
-	head:SetJustifyH("LEFT");
-	head:SetText("One choice per section, ticked by clicking. Every change re-sends the whole selection" ..
-				" and takes effect at the NEXT sheathe change, which is the same limit the readout names.");
+	local close = CreateFrame("Button", "SheatheTestWindowClose", f, "UIPanelCloseButton");
+	close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -3);
+	close:SetFrameLevel(rim:GetFrameLevel() + 1);
 
-	local y = -62;
-	for _, field in ipairs({ "Dir", "Cond" }) do
-		local rows = (field == "Dir") and WHEN_DIR or WHEN_COND;
-		local sub = f:CreateFontString(nil, "OVERLAY", "GameFontNormal");
-		sub:SetPoint("TOPLEFT", f, "TOPLEFT", 12, y);
-		sub:SetText((field == "Dir") and "direction" or "condition");
-		y = y - 20;
-		for _, row in ipairs(rows) do
-			WhenButton(f, y, row, field);
-			y = y - 26;
-		end
-		y = y - 2;
-	end
+	-- Section one: when to animate
+	local label1 = f:CreateFontString(nil, "OVERLAY", "GameFontNormal");
+	label1:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -40);
+	label1:SetText("When to animate");
+	label1:SetTextColor(1, 0.82, 0, 1);
 
-	local state = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall");
-	-- the bottom line, under the last button: it is the pair that answers
-	-- whether the next sheathe change will take the selection
-	state:SetPoint("TOPLEFT", f, "TOPLEFT", 12, y + 4);
-	state:SetWidth(WHEN_WIDTH - 20);
-	state:SetJustifyH("LEFT");
-	f.stateText = state;
-	f:SetScript("OnShow", WhenRefresh);
+	winWhen = CreateFrame("Frame", "SheatheTestWhenDrop", f, "UIDropDownMenuTemplate");
+	winWhen:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -62);
+	UIDropDownMenu_SetWidth(WIN_DD, winWhen);
+	-- the choice read out from the left, as a list is read: this client's
+	-- template sets its own justification, and the switch is the one the API
+	-- carries (justification first, frame second, the way 1.12 spells it)
+	UIDropDownMenu_JustifyText("LEFT", winWhen);
+	UIDropDownMenu_Initialize(winWhen, WhenInit);
+	winWhen:SetScript("OnEnter", DDTooltip(WHEN_CHOICES, WhenCurrent));
+	winWhen:SetScript("OnLeave", GameTooltip_Hide);
+
+	-- Section two: what units the animation is shown for
+	local label2 = f:CreateFontString(nil, "OVERLAY", "GameFontNormal");
+	label2:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -106);
+	label2:SetText("Show animation for");
+	label2:SetTextColor(1, 0.82, 0, 1);
+
+	winUnits = CreateFrame("Frame", "SheatheTestUnitsDrop", f, "UIDropDownMenuTemplate");
+	winUnits:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -128);
+	UIDropDownMenu_SetWidth(WIN_DD, winUnits);
+	UIDropDownMenu_JustifyText("LEFT", winUnits);
+	UIDropDownMenu_Initialize(winUnits, UnitsInit);
+	winUnits:SetScript("OnEnter", DDTooltip(UNITS_CHOICES, UnitsCurrent));
+	winUnits:SetScript("OnLeave", GameTooltip_Hide);
+
+	-- The hint and the line that answers, under the drop-downs
+	local hint = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall");
+	hint:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -172);
+	hint:SetWidth(WIN_WIDTH - WIN_X * 2);
+	hint:SetJustifyH("LEFT");
+	hint:SetTextColor(0.7, 0.7, 0.7, 1);
+	hint:SetText("A choice takes effect at the next sheathe change, which is when the mod reads its controls.");
+
+	winState = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall");
+	winState:SetPoint("TOPLEFT", f, "TOPLEFT", WIN_X, -204);
+	winState:SetWidth(WIN_WIDTH - WIN_X * 2);
+	winState:SetJustifyH("LEFT");
+
+	-- The close button at the bottom right, as the sibling's window has it
+	local done = CreateFrame("Button", "SheatheTestWindowDone", f, "UIPanelButtonTemplate");
+	done:SetWidth(72);
+	done:SetHeight(22);
+	done:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -WIN_X, 12);
+	done:SetText("Close");
+	done:SetScript("OnClick", function() f:Hide(); end);
+
 	return f;
 end
 
-
-local function WhenToggle()
-	if not HasCVar("sheatheUnits") then
-		Say("no sheatheUnits control: sheathe.dll is not loaded or its control channel refused, so the window has nothing to say");
-		Say("(which the log names). The mode file is then the whole setting.");
+local function WindowToggle()
+	if not HasCVar("sheatheAnim") and not HasCVar("sheatheUnits") then
+		Say("neither of the mod's controls is registered: weapondraw.dll is not loaded, or its control channel refused,");
+		Say("so the window has nothing to set. The log names which it was, and the mode file is the whole setting.");
 		return;
 	end
-	if not whenWindow then
-		whenWindow = WindowBuild();
+	if not window then
+		window = WindowBuild();
 		-- a new frame is shown, and the code below is the opening: hide it so
 		-- the opening can show it, which is what makes the first word open
-		whenWindow:Hide();
+		window:Hide();
 	end
-	if whenWindow:IsShown() then
-		whenWindow:Hide();
-		Say("the when window is hidden; /sheathe when shows it again. The selection it holds stays as it was.");
+	-- no chat line either way: the window coming and going is its own answer,
+	-- and a toggle that announces itself is the chatter the debug switch exists
+	-- to keep out of the chat frame
+	if window:IsShown() then
+		window:Hide();
 	else
-		whenWindow:Show();
-		WhenRefresh();
-		WhenSayState();
-		Say("the when window is up: click a button in each section, and the bottom line names what was sent and what the DLL is using.");
+		window:Show();
 	end
 end
 
@@ -440,7 +652,7 @@ local function WhenSayDir(which)
 	elseif which == "stow" or which == "in" then
 		sel.dir = "z";
 	else
-		Say("/sheathe when takes both, draw or stow.");
+		Say("/weapondraw when takes both, draw or stow.");
 		return;
 	end
 	WhenApply("the direction is now " .. GrammarBuild() .. ": d is only the unsheathe direction, z only the sheathe direction, neither both");
@@ -465,7 +677,12 @@ end
 -- chat once per number and says nothing while the number is the same.
 local noteSeen = 0;
 
-local function NoticeTake()
+local function NoticeTake(force)
+	if not force and not debugMode then
+		-- the drain is debug output: with the switch off the notes stay in the
+		-- CVar, and /weapondraw note still takes the newest one on demand
+		return;
+	end
 	local raw = Channel("sheatheNote", NOTE_LEN);
 	if raw == nil then
 		return;
@@ -501,7 +718,7 @@ local watchLast = nil;
 local function WatchSay()
 	local v = StatsRead();
 	if not v then
-		Say("no stats line to watch: the mod has not written one yet, so nothing reached a landing since /sheathe watch was asked for.");
+		Say("no stats line to watch: the mod has not written one yet, so nothing reached a landing since /weapondraw watch was asked for.");
 		if watchLeft > 0 then
 			-- keep counting down, or a watch over a dead mod never ends
 			watchLeft = watchLeft - 1;
@@ -511,7 +728,9 @@ local function WatchSay()
 	local visits = tonumber(v.visits) or 0;
 	if watchLast then
 		Say("the landings ran " .. visits .. " times, +" .. (visits - watchLast) .. " since the last sample.");
-		Say("A figure that stays put while units move around you is a hook that does not run.");
+		if debugMode then
+			Say("A figure that stays put while units move around you is a hook that does not run.");
+		end
 	else
 		Say("watching: the landings have run " .. visits .. " times so far.");
 	end
@@ -527,6 +746,11 @@ tickerFrame:SetScript("OnUpdate", function()
 	end
 	noticeWait = 0.5;
 	NoticeTake();
+	-- the window's answer line, so its "in use" figure keeps up with the mod
+	-- without the window having to poll on its own
+	if window and window:IsShown() then
+		WindowSayState();
+	end
 	if watchLeft <= 0 then
 		return;
 	end
@@ -559,7 +783,7 @@ local function StatsBuild()
 	f:SetFrameStrata("MEDIUM");
 	local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal");
 	title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -10);
-	title:SetText("sheathe.dll");
+	title:SetText("weapondraw.dll");
 	f.labels = {};
 	f.values = {};
 	for i = 1, STATS_ROWS do
@@ -620,7 +844,7 @@ end
 
 local function StatsToggle()
 	if not HasCVar("sheatheStats") then
-		Say("no sheatheStats CVar: sheathe.dll is not loaded, or its CVar functions were not where this WoW.exe keeps them");
+		Say("no sheatheStats CVar: weapondraw.dll is not loaded, or its CVar functions were not where this WoW.exe keeps them");
 		Say("(which the log names). The mode file is the whole setting either way.");
 		return;
 	end
@@ -629,7 +853,7 @@ local function StatsToggle()
 	end
 	if statsFrame:IsShown() then
 		statsFrame:Hide();
-		Say("the readout is hidden; /sheathe stats shows it again.");
+		Say("the readout is hidden; /weapondraw stats shows it again.");
 	else
 		-- pad the channel before showing the frame, so the first thing the frame
 		-- reads is a width the DLL can write into
@@ -650,7 +874,7 @@ local function ProbeSay()
 		end
 	end
 	if have == 0 then
-		Say("none of the mod's five CVars exist: either sheathe.dll is not loaded (a loader that never calls its Load leaves no log line at all)");
+		Say("none of the mod's five CVars exist: either weapondraw.dll is not loaded (a loader that never calls its Load leaves no log line at all)");
 		Say("or the client's CVar Lookup and Register were not where this WoW.exe keeps them, which the log names.");
 		Say("With no channel, the mode file is the whole setting, and the addon's controls do nothing.");
 		return;
@@ -660,14 +884,17 @@ local function ProbeSay()
 	StatsSay();
 end
 
--- ---- /sheathe -------------------------------------------------------------------------------
+-- ---- /weapondraw ----------------------------------------------------------------------------
 
+-- /weapondraw is the name the .dll carries; /sheathe is the old name and
+-- answers the same, so a binding, a habit or an old note keeps working.
+SLASH_WEAPONDRAW1 = "/weapondraw";
 SLASH_SHEATHETEST1 = "/sheathe";
 
 local function Run(msg)
 	local command = string.lower(string.gsub(string.gsub(msg or "", "^%s+", ""), "%s+$", ""));
 	if command == "" or command == "options" then
-		StatsToggle();
+		WindowToggle();
 		return;
 	end
 	if command == "help" then
@@ -675,16 +902,16 @@ local function Run(msg)
 		-- puts each new line in the next slot, systems/ui/messageframe.md), so a
 		-- long message is one line to read: this file breaks its long ones where
 		-- a reader would look anyway.
-		Say("/sheathe: the readout. /sheathe probe: what the mod has and what it decided. /sheathe stats: the readout on screen.");
-		Say("/sheathe watch [seconds]: the landing counter, once a second. /sheathe on|off: the animation control.");
-		Say("/sheathe units <grammar>: which units, in the mode file's letters: p every kind, k the units with no player, #1,8 class ids,");
+		Say("/weapondraw: the Weapon Draw window. /weapondraw probe: what the mod has and what it decided. /weapondraw stats: the readout on screen.");
+		Say("/weapondraw watch [seconds]: the landing counter, once a second. /weapondraw on|off: the animation control.");
+		Say("/weapondraw units <grammar>: which units, in the mode file's letters: p every kind, k the units with no player, #1,8 class ids,");
 		Say("x40 the cap on distinct units, v the log's per-change lines, d only the unsheathe direction, z only the sheathe direction,");
 		Say("h skip a unit at or below 0 health. q is not one of these, and neither are the site letters w, c, t: which sites get hooked is" ..
-			 " decided at load, so t, the three stow sites, comes only from sheathe-mod.mode.");
-		Say("/sheathe when: the window that asks the same two questions with buttons. /sheathe when both|draw|stow" ..
-				 " and /sheathe dead on|off are the same two questions from the chat frame.");
-		Say("/sheathe reset: the mode file's selection. /sheathe note: the mod's last note now.");
-		Say("A control takes effect at the next sheathe change, so /sheathe watch is how you see one.");
+			 " decided at load, so t, the three stow sites, comes only from weapondraw-mod.mode.");
+		Say("/weapondraw when both|draw|stow and /weapondraw dead on|off: the window's questions from the chat frame.");
+		Say("/weapondraw reset: the mode file's selection. /weapondraw note: the mod's last note now. /weapondraw debug: the mod's notes," ..
+			 " the window's sent/in-use line and the watch's explanation in chat.");
+		Say("A control takes effect at the next sheathe change, so /weapondraw watch is how you see one. /sheathe is the old name: it answers the same.");
 		return;
 	end
 	if command == "probe" then
@@ -696,7 +923,11 @@ local function Run(msg)
 		return;
 	end
 	if command == "note" then
-		NoticeTake();
+		NoticeTake(true);
+		return;
+	end
+	if command == "debug" then
+		DebugToggle();
 		return;
 	end
 	if command == "on" or command == "off" then
@@ -726,7 +957,7 @@ local function Run(msg)
 		return;
 	end
 	if command == "when" then
-		WhenToggle();
+		WindowToggle();
 		return;
 	end
 	local _, _, units = string.find(command, "^units%s*(.*)$");
@@ -734,9 +965,12 @@ local function Run(msg)
 		UnitsSet(units);
 		return;
 	end
-	Say("not a /sheathe command: try probe, stats, when, watch, on, off, units, dead, reset, note.");
+	Say("not a /weapondraw command: try probe, stats, when, watch, on, off, units, dead, reset, note, debug.");
 end
 
+SlashCmdList["WEAPONDRAW"] = function(msg)
+	Run(msg);
+end;
 SlashCmdList["SHEATHETEST"] = function(msg)
 	Run(msg);
 end;
@@ -749,14 +983,14 @@ end
 
 -- ---- the key bindings -----------------------------------------------------------------------
 
-BINDING_HEADER_SHEATHETEST            = "SheatheTest";
+BINDING_HEADER_SHEATHETEST            = "Weapon Draw";
 BINDING_NAME_SHEATHETEST_PROBE        = "Probe (say what the mod has)";
 BINDING_NAME_SHEATHETEST_STATS        = "Show or hide the readout";
 BINDING_NAME_SHEATHETEST_ON           = "Animate on";
 BINDING_NAME_SHEATHETEST_OFF          = "Animate off";
 BINDING_NAME_SHEATHETEST_WATCH        = "Watch the counter for 10 s";
 BINDING_NAME_SHEATHETEST_RESET        = "Units: back to the mode file";
-BINDING_NAME_SHEATHETEST_WHEN         = "Open or close the when window";
+BINDING_NAME_SHEATHETEST_WHEN         = "Open or close the Weapon Draw window";
 BINDING_NAME_SHEATHETEST_WHENDRAW     = "Direction: only the unsheathe";
 BINDING_NAME_SHEATHETEST_WHENSTOW     = "Direction: only the sheathe";
 BINDING_NAME_SHEATHETEST_WHENBOTH     = "Direction: both ways";

@@ -1,4 +1,4 @@
-# sheathe.dll — the sheathe animation and sound, for the players you do not control
+# weapondraw.dll — the sheathe animation and sound, for the players you do not control
 
 The 1.12.1 client moves a unit's weapons between its hands and its sheath two
 ways: **at once** (the models jump, no animation, no sound) or **with the
@@ -14,7 +14,7 @@ by this DLL.
 ```
 the server writes UNIT_FIELD_BYTES_2 (field 164) for a remote player
    -> 0x604c70, the watcher of the descriptor's server byte, calls the setter with instant 1
-   -> sheathe.dll's landing hands that call instant 0 instead
+   -> weapondraw.dll's landing hands that call instant 0 instead
    -> the client's own AnimateSheatheChange: 90 HipSheath / 89 Sheath
    -> the sequence's $SHL / $SHR events -> OnSheatheEvent -> PlaySheatheSound
 ```
@@ -163,7 +163,7 @@ Windows SDK**: `<windows.h>` and the i686 import libraries (`kernel32.lib`,
 ```
 cmake --preset win32
 cmake --build --preset release
-python verify_dll.py build\Release\sheathe.dll
+python verify_dll.py build\Release\weapondraw.dll
 ```
 
 `CMakePresets.json`'s `win32` preset carries `"architecture": "Win32"`; without
@@ -173,7 +173,7 @@ stops that configure with a message rather than shipping a dead DLL.
 Fallback, for a machine with MSVC but no CMake:
 
 ```
-python build.py                    # finds cl, its include/lib trees: out\sheathe.dll
+python build.py                    # finds cl, its include/lib trees: out\weapondraw.dll
 python build.py --check            # compiles src/mod.c only, no link
 ```
 
@@ -189,17 +189,17 @@ version 5.0"`) and a 32-bit DLL already carries the subsystem the client loads.
 | file | what it is |
 | --- | --- |
 | `src/mod.c` | the whole mod: the client's facts, the pinned windows, the two landing tables, the detours, the mode ladder, the logging and the exception instrument |
-| `sheathe.def` | the export list: one name, `Load` |
+| `weapondraw.def` | the export list: one name, `Load` |
 | `CMakeLists.txt` `CMakePresets.json` | the canonical 32-bit build |
 | `build.py` | the no-CMake fallback: finds the compiler and the SDK trees by wildcard, names a missing install instead of leaving `LNK1104` to be guessed at |
 | `verify_dll.py` | reads the tables and the slot defines out of `src/mod.c`, then checks them in the linked image: the detours' epilogues, the landings disassembled straight out of `.rdata`, the esp walk, the pins |
 | `probe_hooksite.py` `probe_hooksite.local.txt` | the same pinned windows against a real `WoW.exe`: the bytes, capstone's instruction boundaries, and every E9/resume address proven to be an instruction start |
 | `notes.md` | how the sites were found, and what was ruled out on the way |
-| `addon\SheatheTest\` | the debug addon: `/sheathe`, the readout frame, and the key bindings — what the mod's five CVars turn into in game |
+| `addon\SheatheTest\` | the debug addon: `/weapondraw` (`/sheathe` still answers), the readout frame, and the key bindings — what the mod's five CVars turn into in game |
 
 ## Hook contract
 
-`sheathe.dll` refuses, and logs why, rather than patching a client that is not
+`weapondraw.dll` refuses, and logs why, rather than patching a client that is not
 the build it was written for:
 
 1. the nine-byte prologue of each hooked function, and the seven pinned bytes of
@@ -226,7 +226,7 @@ the build it was written for:
    referenced memory at "0x00000000"`, and the read-back refuses it before any
    hook exists.
 
-## Mode ladder (`sheathe-mod.mode`, next to the `.dll`)
+## Mode ladder (`weapondraw-mod.mode`, next to the `.dll`)
 
 | letter | what runs |
 | --- | --- |
@@ -292,7 +292,7 @@ this client at all, `s` says whether the store, the landing and the run-back
 survive a real sheathe change with the behavior untouched, and `a` is where the
 flag changes.
 
-## Logging (`sheathe-mod.log.txt`, next to the `.dll`)
+## Logging (`weapondraw-mod.log.txt`, next to the `.dll`)
 
 One install line names the rung, the two register-form hook sites (the watcher and
 the reconcile's fallback at their real addresses) and the twelve-site selection as
@@ -408,7 +408,7 @@ load, and the channel is read at the next sheathe change, so a letter that arriv
 there could not unhook anything anyway. Either kind in `sheatheUnits` is logged as
 "the letter … is not a rung or a site or a unit or a direction or a condition" and
 the selection is left alone, so the only way to ask for hooks-only or for one
-machinery's forced-state sites only is to put the letters in `sheathe-mod.mode`
+machinery's forced-state sites only is to put the letters in `weapondraw-mod.mode`
 before the run starts — which is also why the stats line's `controls=` figure and
 its `hooks=` letters are the ones that name what a run actually had.
 
@@ -417,9 +417,9 @@ its `hooks=` letters are the ones that name what a run actually had.
 Both build paths were run and both images verified:
 
 ```
-build\Release\sheathe.dll  156672 bytes  imagebase 0x10000000  machine 0x14c
-out\sheathe.dll            155648 bytes  imagebase 0x14000000  machine 0x14c
-   export Load at RVA 0x2110 / 0x20b0 (ordinal 1)   imports: kernel32.dll only
+build\Release\weapondraw.dll  156672 bytes  imagebase 0x10000000  machine 0x14c
+out\weapondraw.dll            155648 bytes  imagebase 0x14000000  machine 0x14c
+   export Load at RVA 0x2140 / 0x20b0 (ordinal 1)   imports: kernel32.dll only
    k_landing_watcher   38 bytes in .rdata, tail c3
    k_landing_reconcile 38 bytes in .rdata, tail c3
    k_landing_forced    43 bytes in .rdata, tail c3, laid out ten times in the
@@ -456,7 +456,7 @@ disagree with the compiler's choice.
 
 ## Install
 
-Put `sheathe.dll` in the client's folder and name it in `dlls.txt` (VanillaFixes
+Put `weapondraw.dll` in the client's folder and name it in `dlls.txt` (VanillaFixes
 loads it this way: its `VfPatcher` injects the listed DLLs and calls their
 exported `Load` on the main thread later). `DllMain` installs nothing, so a
 loader that never calls `Load` leaves no log lines at all — which is what a run
@@ -465,7 +465,8 @@ with no log means.
 The debug addon is separate: copy `addon\SheatheTest` into the client's `AddOns`
 folder next to `WoW.exe`, so the client finds `SheatheTest\SheatheTest.toc`. It
 does nothing the mod is not already doing — it turns the mod's five CVars into a
-`/sheathe` command, a readout and key bindings, and it pads the two written
+`/weapondraw` command (`/sheathe` still answers), a readout and key bindings, and
+it pads the two written
 channels back to the width the mod writes into. With the addon absent, the mode
 file is the whole setting and the log is the whole readout.
 
@@ -496,7 +497,7 @@ the run was even allowed to do:
 - `f` and `s` — the rungs below animation: pins only, and store plus run-back with
   the behavior untouched.
 
-With the addon in, `/sheathe probe` prints the figures the log's install line and
+With the addon in, `/weapondraw probe` prints the figures the log's install line and
 stats line carry, and the stats line's `controls=` figure is what says whether the
 run even had the in-game channel — `1` registered it, `0` means the mode file asked
 for none and the addon's controls did nothing.
@@ -603,10 +604,10 @@ sites are the only ones anyone has taken at those calls.
   the setter's own rule — the class test `mov eax,[esi+8]` / `mov edx,[eax+8]` /
   `shr edx,4` / `test dl,1` and the relic-slot test `cmp dword [eax+0x40],0` are
   the setter's, and none of it is reproduced here.
-- The mode file is read by exact name, `sheathe-mod.mode` beside the `.dll`, and
+- The mode file is read by exact name, `weapondraw-mod.mode` beside the `.dll`, and
   a report's first line says which file was looked for. A real client showed the
   trap this leaves: its folder carried a file with the name spelled differently,
-  and the log said `no mode file (G:\Games\twmoa_1181\sheathe-mod.mode), so this
+  and the log said `no mode file (G:\Games\twmoa_1181\weapondraw-mod.mode), so this
   is the default rung f`, so the run behind it was the shipping default rather
   than what that file said. A letter that never arrives is a letter that never
   applied, so a run that animates nothing to report starts by checking this line.
